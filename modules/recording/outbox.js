@@ -1,4 +1,4 @@
-// Chunk uploads (PLAN.md 8.5): one request per chunk to /v2/session-replays/chunk, in order,
+// Chunk uploads: one request per chunk to /v2/session-replays/chunk, in order,
 // with retries. Kept apart from the SDK's request queue so a large chunk never holds back
 // events. Jobs are mirrored to IndexedDB, so chunks a closed tab could not send go up on
 // the next page load of the site.
@@ -46,10 +46,28 @@ function createOutbox(options) {
             try {
                 fn(db.transaction(STORE, mode).objectStore(STORE));
             }
-            catch (e) {
+            catch {
                 // storage full or closed: the job stays in memory only
             }
         });
+    }
+
+    /**
+     * Gives a job the ID its own was merged into, and one recorded in offline mode the ID there is by now.
+     * @param {Object} job - upload job
+     */
+    function giveId(job) {
+        var target = options.endpoint();
+        var id = mergedInto[job.device_id] || job.device_id;
+        if (!id && !target.isTemporaryId && job.app_key === target.app_key) {
+            id = target.device_id;
+        }
+        if (id !== job.device_id) {
+            job.device_id = id;
+            withStore("readwrite", function(store) {
+                store.put(job);
+            });
+        }
     }
 
     /** Pick up jobs a previous page load left behind. */
@@ -72,7 +90,7 @@ function createOutbox(options) {
                         forget(job);
                     }
                     else if (!known.has(job.id)) {
-                        job.device_id = mergedInto[job.device_id] || job.device_id;
+                        giveId(job);
                         jobs.push(job);
                     }
                 });
@@ -233,7 +251,7 @@ function createOutbox(options) {
         add: function(job) {
             job.id = job.rid + ":" + job.seq;
             job.created = options.clock();
-            job.device_id = mergedInto[job.device_id] || job.device_id;
+            giveId(job);
             if (jobs.length >= MAX_JOBS) {
                 options.log("warning", "recording outbox is full, dropping the oldest chunk");
                 forget(jobs[0]);
@@ -248,25 +266,20 @@ function createOutbox(options) {
 
         /**
          * The server merges a device ID into another one: the first is gone then, so what waits under it goes under the second.
-         * @param {string} oldId - the ID before
+         * @param {string|undefined} oldId - the ID before, none at the end of offline mode
          * @param {string} newId - the ID it is merged into
          */
         merged: function(oldId, newId) {
-            mergedInto[oldId] = newId;
+            if (oldId) {
+                mergedInto[oldId] = newId;
+            }
             delete mergedInto[newId];
             Object.keys(mergedInto).forEach(function(id) {
                 if (mergedInto[id] === oldId) {
                     mergedInto[id] = newId;
                 }
             });
-            jobs.forEach(function(job) {
-                if (job.device_id === oldId) {
-                    job.device_id = newId;
-                    withStore("readwrite", function(store) {
-                        store.put(job);
-                    });
-                }
-            });
+            jobs.forEach(giveId);
         },
 
         /**
@@ -291,7 +304,7 @@ function createOutbox(options) {
                 try {
                     fetch(url(job), { method: "POST", body: body(job), keepalive: true, credentials: "omit" });
                 }
-                catch (e) {
+                catch {
                     // the next page load sends it
                 }
             });

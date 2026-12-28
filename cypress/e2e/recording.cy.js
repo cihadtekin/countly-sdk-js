@@ -11,19 +11,30 @@ var Utils = require("../../modules/Utils.js");
 var CHUNKS = "**/v2/session-replays/chunk*";
 
 /**
- * Opens the fixture page
+ * Server settings with recording turned on
+ * @param {Object} [c] - the other settings; its own "rec" decides when it has one, undefined for a server that does not send it
+ * @returns {Object} the settings
+ */
+function turnedOn(c) {
+    return Object.assign({ rec: true }, c);
+}
+
+/**
+ * Opens the fixture page, on a server that has recording turned on
  * @param {Array} uploads - from acceptUploads: emptied once this page's module is there, so it holds this page's uploads
  * @param {Object} conf - merged into the init config
- * @param {boolean} consent - give the session_replay consent right after init
+ * @param {boolean} consent - give the session-replay consent right after init
  */
 function openPage(uploads, conf, consent) {
+    conf = Object.assign({}, conf, { behavior_settings: { c: turnedOn(conf.behavior_settings && conf.behavior_settings.c) } });
     hp.haltAndClearStorage(() => {
-        cy.visit("./cypress/fixtures/recording.html?c=" + encodeURIComponent(JSON.stringify(conf || {})) + (consent ? "&consent=1" : ""));
+        visitPage("recording.html?c=" + encodeURIComponent(JSON.stringify(conf)) + (consent ? "&consent=1" : ""));
     });
     // the module attaches once the SDK is initialized
     cy.window().its("Countly.recording.version").should("equal", "0.1.0").then(() => {
         // what the previous test's page sent as it closed (keepalive uploads on pagehide) is not this test's
         uploads.length = 0;
+        uploads.openedAt = Date.now();
     });
 }
 
@@ -54,7 +65,11 @@ function readUpload(req) {
 function acceptUploads() {
     var uploads = [];
     cy.intercept("POST", CHUNKS, (req) => {
-        uploads.push(readUpload(req));
+        var upload = readUpload(req);
+        // (an upload of the previous test's page can arrive while this one runs)
+        if (!uploads.openedAt || Number(upload.query.t) >= uploads.openedAt) {
+            uploads.push(upload);
+        }
         req.reply({ statusCode: 200, body: { result: "Success" } });
     });
     return uploads;
@@ -100,14 +115,14 @@ function checkChunks(chunks, stream) {
 
 /**
  * The events the SDK queued for sending, from every request in its queue
- * @returns {Cypress.Chainable<Array>} [{event, rsid}]
+ * @returns {Cypress.Chainable<Array>} [{event, rsid, device_id}]
  */
 function queuedEvents() {
     return cy.fetch_local_request_queue().then((rq) => {
         var out = [];
         rq.filter((r) => r.events).forEach((r) => {
             JSON.parse(r.events).forEach((event) => {
-                out.push({ event: event, rsid: r.rsid });
+                out.push({ event: event, rsid: r.rsid, device_id: r.device_id });
             });
         });
         return out;
@@ -118,9 +133,10 @@ function queuedEvents() {
  * Opens the page that loads the module before init and tracks its view right after init
  * (fixtures/recording_before_init.html), from a clean storage
  * @param {Object} conf - merged into the init config
- * @param {Object} opts - {consent: give the session_replay consent, late: keep the server's settings back}
+ * @param {Object} opts - {consent: give the session-replay consent, late: keep the server's settings back, which turn recording on otherwise}
  */
 function openBeforeInit(conf, opts) {
+    conf = opts.late ? conf : Object.assign({ behavior_settings: { c: turnedOn() } }, conf);
     var query = "?c=" + encodeURIComponent(JSON.stringify(conf || {})) + (opts.consent ? "&consent=1" : "") + (opts.late ? "&sc=late" : "");
     hp.haltAndClearStorage(() => {
         cy.visit("./cypress/fixtures/recording_before_init.html" + query);
@@ -129,17 +145,151 @@ function openBeforeInit(conf, opts) {
 }
 
 /**
- * Delivers server settings to the page as a later answer would arrive (through the stored config)
- * @param {Object} c - the settings
- * @param {number} [at] - when the server gave them
+ * Delivers server settings to the page as a later answer would arrive (through the stored config), with recording turned on
+ * @param {Object} c - the other settings; its own "rec" decides when it has one
+ * @param {number} [t] - when the server gave them, now when it is left out
  */
-function deliverServerSettings(c, at) {
+function deliverServerSettings(c, t) {
     cy.window().then((win) => {
         var key = hp.appKey + "/cly_config";
-        var value = JSON.stringify({ v: 2, t: Date.now(), c: c, at: at });
+        var value = JSON.stringify({ v: 2, t: t || Date.now(), c: turnedOn(c) });
         win.localStorage.setItem(key, value);
         win.dispatchEvent(new win.StorageEvent("storage", { key: key, newValue: value }));
     });
+}
+
+/** @returns {Cypress.Chainable<Array>} the IDs of the recordings that wait in the browser to be sent, one for each part of them */
+function waitingRecordings() {
+    return cy.window().then((win) => new Cypress.Promise((resolve, reject) => {
+        var req = win.indexedDB.open("countly_recordings");
+        req.onerror = reject;
+        req.onsuccess = () => {
+            var all = req.result.transaction("outbox").objectStore("outbox").getAll();
+            all.onerror = reject;
+            all.onsuccess = () => {
+                req.result.close();
+                resolve(all.result.map((job) => job.rid));
+            };
+        };
+    }));
+}
+
+/**
+ * Clicks an element of the page as a visitor does with the pointer
+ * @param {Window} win - the page
+ * @param {Element} el - the element
+ * @param {number} [times] - clicks in a row, one when absent
+ */
+function clickOn(win, el, times) {
+    var box = el.getBoundingClientRect();
+    for (var i = 1; i <= (times || 1); i++) {
+        el.dispatchEvent(new win.MouseEvent("click", { bubbles: true, composed: true, cancelable: true, view: win, detail: i, clientX: box.left + 5, clientY: box.top + 5 }));
+    }
+}
+
+/**
+ * Clicks as a visitor does: the browser itself makes the events, so they are trusted, unlike those of clickOn
+ * @param {string|Function} from - where the button goes down: a selector, or (document) that gives the element
+ * @param {string|Function} [to] - where it comes up, the same element when absent
+ * @returns {Cypress.Chainable} a chain that goes on once the page got the click
+ */
+function visitorClick(from, to) {
+    var find = (win, what) => typeof what === "string" ? win.document.querySelector(what) : what(win.document);
+    if (Cypress.isBrowser("firefox")) {
+        return cy.window({ log: false }).then((win) => clickAsVisitor(win, find(win, from), find(win, to || from)));
+    }
+    var send = (win, type, el) => {
+        var box = el.getBoundingClientRect();
+        // the page is shown in a frame of the window, scaled
+        var frame = window.top.document.querySelector("iframe.aut-iframe").getBoundingClientRect();
+        var scale = frame.width / win.innerWidth;
+        var point = { x: frame.left + (box.left + box.width / 2) * scale, y: frame.top + (box.top + box.height / 2) * scale };
+        return Cypress.automation("remote:debugger:protocol", { command: "Input.dispatchMouseEvent", params: Object.assign({ type: type, button: "left", clickCount: 1 }, point) });
+    };
+    return cy.window({ log: false }).then((win) => send(win, "mousePressed", find(win, from)).then(() => send(win, "mouseReleased", find(win, to || from))));
+}
+
+/**
+ * The same in Firefox, which Cypress can not make click: the test sends what the browser would, and trustVisitorClicks makes
+ * the page take it for the browser's own
+ * @param {Window} win - the page
+ * @param {Element} from - where the button goes down
+ * @param {Element} to - where it comes up
+ */
+function clickAsVisitor(win, from, to) {
+    // what is under the pointer in the middle of an element, also inside a web component
+    var under = (el) => {
+        var box = el.getBoundingClientRect();
+        var at = { clientX: box.left + box.width / 2, clientY: box.top + box.height / 2 };
+        var found = win.document.elementFromPoint(at.clientX, at.clientY);
+        while (found.shadowRoot && found.shadowRoot.elementFromPoint(at.clientX, at.clientY) !== found) {
+            found = found.shadowRoot.elementFromPoint(at.clientX, at.clientY);
+        }
+        return { el: found, at: at };
+    };
+    var send = (Type, type, el, at) => el.dispatchEvent(new Type(type, Object.assign({ bubbles: true, composed: true, cancelable: true, view: win, detail: 1 }, at)));
+    var down = under(from);
+    var up = under(to);
+    // (a page that cancels the press gets no mouse events, only the click)
+    if (send(win.PointerEvent, "pointerdown", down.el, down.at)) {
+        send(win.MouseEvent, "mousedown", down.el, down.at);
+        send(win.MouseEvent, "mouseup", up.el, up.at);
+    }
+    var both = down.el;
+    while (!both.contains(up.el)) {
+        both = both.parentElement;
+    }
+    win.isVisitorClick = true;
+    send(win.MouseEvent, "click", both, up.at);
+    win.isVisitorClick = false;
+}
+
+/**
+ * Gives the page's listeners the clicks of clickAsVisitor as trusted ones, which no script can make
+ * @param {Window} win - the page, before it loads
+ */
+function trustVisitorClicks(win) {
+    var add = win.addEventListener;
+    var wrapped = new WeakMap();
+    var trusted = new WeakMap();
+    var trust = (event) => {
+        var get = (target, name) => name === "isTrusted" || (typeof target[name] === "function" ? target[name].bind(target) : target[name]);
+        trusted.set(event, trusted.get(event) || new Proxy(event, { get: get }));
+        return trusted.get(event);
+    };
+    win.addEventListener = function(type, listener, options) {
+        if (type === "click" && !wrapped.has(listener)) {
+            wrapped.set(listener, (event) => listener.call(win, win.isVisitorClick ? trust(event) : event));
+        }
+        return add.call(win, type, type === "click" ? wrapped.get(listener) : listener, options);
+    };
+}
+
+/**
+ * Opens a page of the tests
+ * @param {string} address - the fixture and its query
+ * @returns {Cypress.Chainable} as cy.visit
+ */
+function visitPage(address) {
+    return cy.visit("./cypress/fixtures/" + address, Cypress.isBrowser("firefox") ? { onBeforeLoad: trustVisitorClicks } : {});
+}
+
+/**
+ * The [CLY]_recording_click events the SDK queued, once it turned them into requests
+ * @returns {Cypress.Chainable<Array>} [{event, rsid, device_id}], in the order recorded
+ */
+function recordedClicks() {
+    cy.wait(1000);
+    return queuedEvents().then((events) => events.filter((e) => e.event.key === "[CLY]_recording_click"));
+}
+
+/**
+ * The [CLY]_action events the SDK queued, once it turned them into requests
+ * @returns {Cypress.Chainable<Array>} events, in the order recorded
+ */
+function queuedActions() {
+    cy.wait(1000);
+    return queuedEvents().then((events) => events.map((e) => e.event).filter((event) => event.key === "[CLY]_action"));
 }
 
 /**
@@ -204,10 +354,26 @@ describe("Session Replay recording", () => {
         cy.on("uncaught:exception", () => false);
     });
 
-    it("records nothing and stamps no stream without the session_replay consent, even with require_consent off", () => {
-        var uploads = acceptUploads();
-        openPage(uploads, { recording: { keyframeInterval: 2, after: 1 } }, false);
+    it("while no consent is required, records without a consent call and sends no consent request", () => {
+        openPage([], { recording: { keyframeInterval: 2 } }, false);
+        cy.window().its("Countly.recording").invoke("status").its("buffering").should("equal", true);
         cy.window().then((win) => {
+            win.Countly.add_consent("session-replay");
+            win.Countly.remove_consent("session-replay");
+        });
+        // consent changes are sent a second after the last one
+        cy.wait(1500);
+        cy.fetch_local_request_queue().then((rq) => {
+            expect(rq.filter((r) => r.consent)).to.have.length(0);
+        });
+        cy.window().its("Countly.recording").invoke("status").its("buffering").should("equal", true);
+    });
+
+    it("while consent is required, records nothing and stamps no stream without the session-replay consent", () => {
+        var uploads = acceptUploads();
+        openPage(uploads, { require_consent: true, recording: { keyframeInterval: 2, after: 1 } }, false);
+        cy.window().then((win) => {
+            win.Countly.add_consent("events");
             expect(win.Countly.recording.status().buffering).to.equal(false);
             expect(win.Countly.recording.send({ reason: "tests", after: 1 })).to.equal(null);
             win.Countly.add_event({ key: "without_consent" });
@@ -221,40 +387,63 @@ describe("Session Replay recording", () => {
             expect(sent.rsid).to.equal(undefined);
             expect(events.some((e) => e.event.key === "[CLY]_recording_start")).to.equal(false);
         });
-    });
-
-    it("with require_consent off, tells the server the session_replay consent and that the other features are on", () => {
-        var uploads = acceptUploads();
-        openPage(uploads, { recording: { keyframeInterval: 2 } }, true);
-        cy.wait(1500);
-        cy.fetch_local_request_queue().then((rq) => {
-            var consents = rq.filter((r) => r.consent).map((r) => JSON.parse(r.consent));
-            expect(consents, "a consent request").to.have.length.of.at.least(1);
-            var last = consents[consents.length - 1];
-            expect(last.session_replay, "session_replay").to.equal(true);
-            // consent is not required: the SDK tracks these, and the server is told so
-            ["sessions", "events", "views", "clicks", "scrolls", "forms", "crashes", "users"].forEach((f) => {
-                expect(last[f], f).to.equal(true);
-            });
-        });
-    });
-
-    it("tells the server of the session_replay consent even when another copy of the SDK on the page replaced Countly.features", () => {
-        var uploads = acceptUploads();
-        openPage(uploads, { recording: { keyframeInterval: 2 } }, false);
         cy.window().then((win) => {
-            // a site's own, older SDK on the same page writes its feature list over the shared object
-            win.Countly.features = win.Countly.features.filter((f) => f !== "session_replay");
-            win.Countly.add_consent("session_replay");
+            win.Countly.add_consent("session-replay");
+            expect(win.Countly.recording.status().buffering).to.equal(true);
         });
-        // consent changes are sent a second after the last one
-        cy.wait(1500);
-        cy.fetch_local_request_queue().then((rq) => {
-            var consents = rq.filter((r) => r.consent).map((r) => JSON.parse(r.consent));
-            expect(consents, "a consent request").to.have.length.of.at.least(1);
-            expect(consents[consents.length - 1].session_replay, "the session_replay consent").to.equal(true);
+    });
+
+    it("in the temporary consent mode, records nothing before the visitor decides", () => {
+        openPage([], { require_consent: true, enable_temp_consent_mode: true, recording: { keyframeInterval: 2 } }, false);
+        cy.window().then((win) => {
+            expect(win.Countly.recording.status().buffering).to.equal(false);
+            expect(win.sessionStorage.getItem("cly_rsid")).to.equal(null);
+            win.Countly.add_all_consents();
+            expect(win.Countly.recording.status().buffering).to.equal(true);
         });
+    });
+
+    it("ends what records when the server starts to require consent", () => {
+        openPage([], { recording: { keyframeInterval: 2 } }, false);
         cy.window().its("Countly.recording").invoke("status").its("buffering").should("equal", true);
+        deliverServerSettings({ cr: true });
+        cy.window().its("Countly.recording").invoke("status").its("buffering").should("equal", false);
+    });
+
+    it("records nothing until the server turns it on, whatever the page's own options say", () => {
+        var uploads = acceptUploads();
+        openPage(uploads, { recording: { enabled: true, keyframeInterval: 2 }, behavior_settings: { c: { rec: undefined } } }, true);
+        cy.wait(2500);
+        cy.window().then((win) => {
+            expect(win.Countly.recording.status().buffering).to.equal(false);
+            expect(win.Countly.recording.send({ reason: "tests", after: 1 })).to.equal(null);
+        });
+        deliverServerSettings({});
+        cy.window().its("Countly.recording").invoke("status").its("buffering").should("equal", true);
+    });
+
+    it("ends on an open page when the server turns it off: what records is sent, and later requests carry no stream", () => {
+        var uploads = acceptUploads();
+        var rid = null;
+        openPage(uploads, { recording: { keyframeInterval: 2 } }, true);
+        cy.window().its("Countly.recording").invoke("status").its("buffering").should("equal", true);
+        cy.window().then((win) => {
+            rid = win.Countly.recording.send({ reason: "tests", after: 60 });
+        });
+        deliverServerSettings({ rec: false });
+        cy.window().then((win) => {
+            var status = win.Countly.recording.status();
+            expect(status.buffering).to.equal(false);
+            expect(status.bufferedMs).to.equal(0);
+            win.Countly.add_event({ key: "after_the_end" });
+        });
+        recordingUploads(uploads, () => rid).then((chunks) => {
+            expect(chunks.length).to.be.above(0);
+        });
+        cy.wait(1500);
+        queuedEvents().then((events) => {
+            expect(events.find((e) => e.event.key === "after_the_end").rsid).to.equal(undefined);
+        });
     });
 
     it("with the consent, stamps the tab's stream on its requests, and send() uploads the seconds before it and after", () => {
@@ -327,11 +516,99 @@ describe("Session Replay recording", () => {
         });
     });
 
+    [
+        { name: "a change of user", change: (win) => win.Countly.change_id("next", false), beginsSession: true },
+        {
+            name: "a change of user in another tab",
+            // as that tab tells the others of it
+            change: (win) => win.dispatchEvent(new win.StorageEvent("storage", { key: hp.appKey + "/cly_handover", newValue: JSON.stringify({ at: Date.now(), id: "next", t: 0 }) }))
+        },
+        {
+            name: "a change of user with offline mode in between",
+            change: (win) => {
+                win.Countly.enable_offline_mode();
+                win.Countly.disable_offline_mode("next");
+            }
+        }
+    ].forEach(({ name, change, beginsSession }) => {
+        it(name + " ends what records: it is sent as the user before, and the next one records on a stream of its own", () => {
+            var uploads = acceptUploads();
+            var before = { device_id: "visitor" };
+            var next = { device_id: "next" };
+            openPage(uploads, { recording: { keyframeInterval: 2 }, device_id: "visitor", manual_session_control: false }, false);
+            cy.window().its("Countly.recording").invoke("status").its("buffering").should("equal", true);
+            cy.window().then((win) => {
+                before.stream = win.sessionStorage.getItem("cly_rsid");
+                before.rid = win.Countly.recording.send({ after: 60 });
+                change(win);
+                next.stream = win.sessionStorage.getItem("cly_rsid");
+                next.rid = win.Countly.recording.send({ after: 1 });
+                expect(next.stream).to.match(/^s[0-9a-f]{24}$/).and.not.equal(before.stream);
+            });
+            [before, next].forEach((user) => {
+                recordingUploads(uploads, () => user.rid).then((chunks) => {
+                    chunks.forEach((chunk) => expect(chunk.query).to.include(user));
+                });
+            });
+            cy.fetch_local_request_queue().then((rq) => {
+                var requests = rq.filter((r) => r.device_id === "next");
+                expect(requests.some((r) => r.begin_session), "a session of the next user").to.equal(!!beginsSession);
+                expect([...new Set(requests.map((r) => r.rsid))], "the streams the next user's requests name").to.deep.equal([next.stream]);
+            });
+        });
+    });
+
+    it("a change of the app key ends what records: it waits for a page of that app, and the next one records on a stream of its own", () => {
+        var uploads = acceptUploads();
+        var before = { app_key: hp.appKey };
+        var next = { app_key: "ANOTHER_APP_KEY" };
+        openPage(uploads, { recording: { keyframeInterval: 2 } }, true);
+        cy.window().its("Countly.recording").invoke("status").its("buffering").should("equal", true);
+        cy.window().then((win) => {
+            before.stream = win.sessionStorage.getItem("cly_rsid");
+            before.rid = win.Countly.recording.send({ after: 60 });
+            win.Countly.change_app_key(next.app_key);
+            next.stream = win.sessionStorage.getItem("cly_rsid");
+            next.rid = win.Countly.recording.send({ after: 1 });
+            expect(next.stream).to.match(/^s[0-9a-f]{24}$/).and.not.equal(before.stream);
+        });
+        recordingUploads(uploads, () => next.rid).then((chunks) => {
+            expect(uploads.length, "nothing else is sent").to.equal(chunks.length);
+            chunks.forEach((chunk) => expect(chunk.query).to.include(next));
+        });
+        cy.window().then((win) => win.Countly.change_app_key(before.app_key));
+        recordingUploads(uploads, () => before.rid).then((chunks) => {
+            chunks.forEach((chunk) => expect(chunk.query).to.include(before));
+        });
+    });
+
+    it("what is recorded in offline mode waits for the ID that ends it, and goes under it also when another user comes right after", () => {
+        var uploads = acceptUploads();
+        var rid = null;
+        openPage(uploads, { recording: { keyframeInterval: 2 }, device_id: null, offline_mode: true }, true);
+        cy.window().its("Countly.recording").invoke("status").its("buffering").should("equal", true);
+        cy.window().then((win) => {
+            rid = win.Countly.recording.send({ after: 1 });
+        });
+        cy.window().its("Countly.recording").invoke("status").its("pendingUploads").should("be.above", 0);
+        cy.window().then((win) => {
+            expect(uploads).to.have.length(0);
+            win.Countly.disable_offline_mode("signed-in");
+            win.Countly.change_id("next", false);
+        });
+        recordingUploads(uploads, () => rid).then((chunks) => {
+            chunks.forEach((chunk) => expect(chunk.query.device_id).to.equal("signed-in"));
+        });
+    });
+
     it("signs its uploads with the salt, also those a closing page sends, and adds no checksum without one", () => {
         var sent = [];
         // not taken yet: the chunk waits, and goes again as the page closes
         cy.intercept("POST", CHUNKS, (req) => {
-            sent.push(req.url.split("?")[1]);
+            // (what the page before sent as it closed can arrive while this one is tested)
+            if (Number(new URL(req.url).searchParams.get("t")) >= sent.openedAt) {
+                sent.push(req.url.split("?")[1]);
+            }
             req.reply({ statusCode: 409, body: { retry_after: 3600 } });
         });
         var sendWithConf = (conf) => {
@@ -493,7 +770,7 @@ describe("Session Replay recording", () => {
                     win.Countly.recording.send({ after: 4 });
                 });
             }
-            deliverServerSettings({ rec_mask: "strict" }, 1000);
+            deliverServerSettings({ rec_mask: "strict" });
             cy.window().then((win) => {
                 sent.addText("SHOWNAFTER");
                 if (!open) {
@@ -533,7 +810,7 @@ describe("Session Replay recording", () => {
         });
         cy.window().then((win) => {
             // the settings reach the next page only
-            win.localStorage.setItem(hp.appKey + "/cly_config", JSON.stringify({ v: 2, t: Date.now(), c: { rec_mask: "strict" }, at: 1000 }));
+            win.localStorage.setItem(hp.appKey + "/cly_config", JSON.stringify({ v: 2, t: Date.now(), c: turnedOn({ rec_mask: "strict" }) }));
         });
         cy.visit("./cypress/fixtures/recording.html?consent=1&keep=1&c=" + encodeURIComponent(JSON.stringify(conf)));
         cy.window().its("Countly.recording").invoke("status").its("buffering").should("equal", true);
@@ -550,8 +827,8 @@ describe("Session Replay recording", () => {
         var study = { id: "study_e2e", until: Date.now() + 3600000, md: 600, idle: 300, ia: false, av: false };
         var stream = null;
         var rid = null;
-        // the triggered buffer is off (rec: false): only the study records
-        openPage(uploads, { recording: { keyframeInterval: 2 }, behavior_settings: { c: { rec: false, rec_st: study } } }, true);
+        // the settings carry no rec, which turns on the recordings of triggers: only the study records
+        openPage(uploads, { recording: { keyframeInterval: 2 }, behavior_settings: { c: { rec: undefined, rec_st: study } } }, true);
         cy.window().its("Countly.recording").invoke("status").its("study.id").should("equal", "study_e2e");
         cy.window().then((win) => {
             var status = win.Countly.recording.status();
@@ -582,25 +859,565 @@ describe("Session Replay recording", () => {
         });
     });
 
-    it("withdrawing the consent stops recording, and the tab's later requests carry no stream", () => {
+    it("a study that collects interactions records the scroll depth of the views it sees, on a site that does not track scrolls", () => {
+        acceptUploads();
+        var study = { id: "study_scrolls", until: Date.now() + 3600000, md: 600, idle: 300, ia: true, av: false };
+        openPage([], { recording: { keyframeInterval: 2 }, behavior_settings: { c: { rec: false, rec_st: study } } }, true);
+        cy.window().its("Countly.recording").invoke("status").its("study.id").should("equal", "study_scrolls");
+        var scrollTo = (y) => {
+            cy.window().then((win) => win.scrollTo(0, y));
+            cy.wait(300);
+        };
+        var nextView = (name) => cy.window().then((win) => win.Countly.track_pageview(name));
+        cy.window().then((win) => {
+            win.document.body.style.height = "5000px";
+        });
+        nextView("first");
+        scrollTo(1200);
+        scrollTo(400);
+        nextView("second");
+        scrollTo(900);
+        cy.window().then((win) => win.Countly.recording.stop());
+        nextView("after the recording");
+        scrollTo(3000);
+        nextView("last");
+        cy.window().then((win) => {
+            queuedActions().then((actions) => {
+                expect(actions.map((a) => [a.segmentation.type, a.segmentation.y - win.innerHeight])).to.deep.equal([["scroll", 1200], ["scroll", 900]]);
+            });
+        });
+    });
+
+    it("a study that collects interactions gets rage, dead and error clicks while it records, on a site that does not track clicks, and none of what the page hides", () => {
+        var study = { id: "study_clicks", until: Date.now() + 3600000, md: 600, idle: 300, ia: true, av: false };
+        openPage([], { recording: { keyframeInterval: 2 }, behavior_settings: { c: { rec: false, rec_st: study } } }, true);
+        cy.window().its("Countly.recording").invoke("status").its("study.id").should("equal", "study_clicks");
+        cy.window().then((win) => {
+            win.document.getElementById("pay").insertAdjacentHTML("afterend", "<button id='breaks'>Breaks</button><div class='cly-mask'><button id='key5'>5</button></div>");
+            clickOn(win, win.document.getElementById("key5"), 4);
+            clickOn(win, win.document.getElementById("pay"), 4);
+        });
+        cy.wait(2500);
+        cy.window().then((win) => {
+            clickOn(win, win.document.getElementById("breaks"));
+            win.dispatchEvent(new win.ErrorEvent("error", { message: "failed", error: new win.Error("failed") }));
+        });
+        cy.window().then((win) => {
+            win.Countly.recording.stop();
+            clickOn(win, win.document.getElementById("pay"), 4);
+        });
+        cy.wait(2500);
+        queuedActions().then((actions) => {
+            expect(actions.map((a) => a.segmentation.type + " " + a.segmentation.sel)).to.deep.equal(["rage_click button#pay", "dead_click button#pay", "error_click button#breaks"]);
+        });
+    });
+
+    it("a heatmap gets the same clicks with a recording as without one", () => {
+        [true, false].forEach((isOn) => {
+            openPage([], { behavior_settings: { c: { rec: isOn } } }, true);
+            cy.window().its("Countly.recording").invoke("status").its("buffering").should("equal", isOn);
+            cy.window().then((win) => {
+                win.Countly.track_clicks();
+                win.document.body.insertAdjacentHTML("beforeend", "<button id='masked' class='cly-mask'>5</button>");
+                [1, 2, 3].forEach(() => clickOn(win, win.document.getElementById("pay")));
+            });
+            cy.wait(1100);
+            cy.window().then((win) => clickOn(win, win.document.getElementById("masked")));
+            queuedActions().then((actions) => {
+                expect(actions.length, "one click a second, also on what a recording hides").to.equal(2);
+                actions.forEach((action) => {
+                    expect(Object.keys(action.segmentation).sort()).to.deep.equal(["domain", "height", "type", "view", "width", "x", "y"]);
+                });
+            });
+        });
+    });
+
+    it("withdrawing the consent ends what records and sends it, and the tab's later requests carry no stream", () => {
         var uploads = acceptUploads();
-        openPage(uploads, { recording: { keyframeInterval: 2, after: 1 } }, true);
+        var rid = null;
+        openPage(uploads, { require_consent: true, recording: { keyframeInterval: 2 } }, true);
         cy.window().its("Countly.recording").invoke("status").its("buffering").should("equal", true);
         cy.window().then((win) => {
-            win.Countly.remove_consent(["session_replay"]);
+            win.Countly.add_consent("events");
+            rid = win.Countly.recording.send({ after: 60 });
+            win.Countly.remove_consent(["session-replay"]);
             var status = win.Countly.recording.status();
             expect(status.buffering).to.equal(false);
             expect(status.bufferedMs).to.equal(0);
             expect(win.Countly.recording.send({ reason: "tests", after: 1 })).to.equal(null);
             win.Countly.add_event({ key: "after_withdrawal" });
         });
-        cy.wait(3000).then(() => {
-            expect(uploads).to.have.length(0);
+        recordingUploads(uploads, () => rid).then((chunks) => {
+            expect(uploads.length, "nothing else is sent").to.equal(chunks.length);
         });
+        cy.wait(1500);
         queuedEvents().then((events) => {
             expect(events.find((e) => e.event.key === "after_withdrawal").rsid).to.equal(undefined);
         });
     });
+
+    [
+        { name: "is still sent after the server turned tracking off", stop: () => deliverServerSettings({ tracking: false }), isSent: true, waits: false },
+        { name: "is dropped when the visitor opts out", stop: () => cy.window().then((win) => win.Countly.opt_out()), isSent: false, waits: false },
+        {
+            name: "stays, unsent, on a page that takes the visitor for a bot",
+            nextPage: (win) => Object.defineProperty(win.navigator, "userAgent", { value: "Googlebot" }),
+            isSent: false,
+            waits: true
+        }
+    ].forEach(({ name, stop, nextPage, isSent, waits }) => {
+        it("a recording that waits to be sent " + name, () => {
+            var rid = null;
+            var nextPageAt = null;
+            var sentByNextPage = 0;
+            cy.intercept("POST", CHUNKS, (req) => {
+                // (the first page sends what waits once more as it closes)
+                if (nextPageAt && Number(new URL(req.url).searchParams.get("t")) >= nextPageAt) {
+                    sentByNextPage++;
+                }
+                req.reply(nextPageAt ? { statusCode: 200, body: { ok: true } } : { statusCode: 409, body: { ok: false, retry_after: 60 } });
+            });
+            openPage([], { recording: { keyframeInterval: 2 } }, false);
+            cy.window().its("Countly.recording").invoke("status").its("buffering").should("equal", true);
+            cy.window().then((win) => {
+                rid = win.Countly.recording.send({ after: 1 });
+            });
+            cy.window().its("Countly.recording").invoke("status").its("pendingUploads").should("be.above", 0);
+            if (stop) {
+                stop();
+            }
+            cy.visit("./cypress/fixtures/recording.html?keep=1", {
+                onBeforeLoad: (win) => {
+                    nextPageAt = Date.now();
+                    if (nextPage) {
+                        nextPage(win);
+                    }
+                }
+            });
+            cy.window().its("Countly.recording.version").should("equal", "0.1.0");
+            cy.wait(2000);
+            waitingRecordings().then((rids) => {
+                expect(sentByNextPage > 0, "sent").to.equal(isSent);
+                // (what an earlier test left for another user still waits)
+                expect(rids.includes(rid), "waiting").to.equal(waits);
+            });
+        });
+    });
+
+    it("follows the visitor who opts out in another tab, and in again", () => {
+        var rid = null;
+        var followOtherTab = (isIgnored) => cy.window().then((win) => {
+            win.dispatchEvent(new win.StorageEvent("storage", { key: hp.appKey + "/cly_ignore", newValue: String(isIgnored) }));
+        });
+        cy.intercept("POST", CHUNKS, { statusCode: 409, body: { ok: false, retry_after: 60 } });
+        openPage([], { recording: { keyframeInterval: 2 } }, false);
+        cy.window().its("Countly.recording").invoke("status").its("buffering").should("equal", true);
+        cy.window().then((win) => {
+            rid = win.Countly.recording.send({ after: 1 });
+        });
+        cy.window().its("Countly.recording").invoke("status").its("pendingUploads").should("be.above", 0);
+        followOtherTab(true);
+        cy.window().its("Countly.recording").invoke("status").its("buffering").should("equal", false);
+        cy.wait(500);
+        waitingRecordings().then((rids) => expect(rids).to.not.include(rid));
+        followOtherTab(false);
+        cy.window().its("Countly.recording").invoke("status").its("buffering").should("equal", true);
+    });
+
+    it("ends what records and drops what waits of a visit that the site ignores as an agent's", () => {
+        var uploads = acceptUploads();
+        openPage(uploads, { recording: { keyframeInterval: 2 } }, false);
+        cy.window().its("Countly.recording").invoke("status").its("buffering").should("equal", true);
+        cy.window().then((win) => {
+            win.Countly.recording.send({ after: 1 });
+        });
+        // (the browser of the tests shows that software drives it)
+        deliverServerSettings({ iga: true });
+        cy.window().then((win) => {
+            expect(win.Countly.recording.status().buffering).to.equal(false);
+            expect(win.Countly.recording.send({ after: 1 })).to.equal(null);
+        });
+        cy.wait(2000).then(() => {
+            expect(uploads).to.have.length(0);
+        });
+    });
+
+    describe("tells of the clicks of a recording", () => {
+        var study = (ia) => ({ id: "study_clicks", until: Date.now() + 3600000, md: 600, idle: 300, ia: ia, av: false });
+
+        /**
+         * Opens a page with these contents, which the recorder has read
+         * @param {string} html - the contents
+         * @param {Object} c - the server's settings
+         * @param {Object} [recording] - the recording options
+         * @param {boolean} [consent] - the site requires consent and gets only the one of the recording
+         */
+        function openWith(html, c, recording, consent) {
+            openPage([], { recording: Object.assign({ keyframeInterval: 2 }, recording), device_id: "visitor", behavior_settings: { c: c }, require_consent: !!consent }, !!consent);
+            cy.window().its("Countly.recording").invoke("status").should((status) => {
+                expect(status.buffering || !!status.study).to.equal(true);
+            });
+            cy.window().then((win) => {
+                win.document.body.innerHTML = html;
+            });
+            cy.wait(500);
+        }
+        var names = (clicks) => clicks.map((click) => click.event.segmentation.sel);
+        var words = (clicks) => clicks.map((click) => click.event.segmentation.txt);
+
+        it("at once while a study that collects interactions records, before the page handles it: as track_clicks has it, with its element and the words before it", () => {
+            openWith("<div style='height:1500px'></div><p id='bar'><button class='primary' style='margin-left:40px'>Sign <b>out</b></button></p>", { rec: undefined, rec_st: study(true) });
+            var stream = null;
+            cy.window().then((win) => {
+                stream = win.sessionStorage.getItem("cly_rsid");
+                win.Countly.track_clicks();
+                var button = win.document.querySelector("#bar button");
+                button.addEventListener("click", () => {
+                    button.textContent = "Signed out";
+                    win.Countly.change_id("next", false);
+                });
+                win.scrollTo(0, 1200);
+            });
+            cy.wait(500);
+            var from = 0;
+            cy.then(() => {
+                from = Date.now();
+            });
+            visitorClick("#bar button").then(() => {
+                var to = Date.now();
+                recordedClicks().then((clicks) => queuedActions().then((actions) => {
+                    expect(clicks.length).to.equal(1);
+                    expect(clicks[0]).to.include({ device_id: "visitor", rsid: stream });
+                    expect(clicks[0].event.count).to.equal(1);
+                    expect(clicks[0].event.timestamp).to.be.within(from, to);
+                    var plain = actions[0].segmentation;
+                    expect(plain.y, "in the page").to.be.above(1500);
+                    expect(clicks[0].event.segmentation).to.deep.equal({
+                        x: Math.round(plain.x), y: Math.round(plain.y), width: plain.width, height: plain.height, view: plain.view, sel: "p#bar > button.primary", txt: "Sign out"
+                    });
+                }));
+            });
+        });
+
+        it("not while a study records that does not collect interactions, nor while nothing opened a recording", () => {
+            openWith("<button id='a'>A</button>", { rec_st: study(false) });
+            visitorClick("#a");
+            recordedClicks().should("have.length", 0);
+        });
+
+        it("when a trigger opens a recording: those kept in its window, each with its own time, then each until it closes, and each once", () => {
+            openWith("<button id='a'>A</button><button id='b'>B</button><button id='c'>C</button><button id='d'>D</button><button id='e'>E</button>", {});
+            var times = [];
+            var clickAndNote = (selector) => visitorClick(selector).then(() => times.push(Date.now()));
+            clickAndNote("#a");
+            cy.wait(2500);
+            clickAndNote("#b");
+            recordedClicks().should("have.length", 0);
+            cy.window().then((win) => win.Countly.recording.send({ after: 4 }));
+            clickAndNote("#c");
+            // another recording of the same seconds
+            cy.window().then((win) => win.Countly.recording.send({ after: 1 }));
+            clickAndNote("#d");
+            cy.wait(4500);
+            clickAndNote("#e");
+            recordedClicks().then((clicks) => {
+                expect(names(clicks)).to.deep.equal(["button#a", "button#b", "button#c", "button#d"]);
+                clicks.forEach((click, i) => expect(click.event.timestamp, "the time of " + names(clicks)[i]).to.be.within(times[i] - 500, times[i]));
+            });
+        });
+
+        it("once when a study and a triggered recording run together", () => {
+            openWith("<button id='a'>A</button><button id='b'>B</button>", { rec_st: study(true) });
+            visitorClick("#a");
+            cy.window().then((win) => win.Countly.recording.send({ after: 2 }));
+            visitorClick("#b");
+            cy.window().then((win) => win.Countly.recording.stop());
+            visitorClick("#b");
+            recordedClicks().then((clicks) => expect(names(clicks)).to.deep.equal(["button#a", "button#b"]));
+        });
+
+        it("as an event of the SDK itself: with the consent of the recording alone, and whatever is set for the site's events", () => {
+            openWith("<button id='a'>Continue to payment</button>", { rec_st: study(true), cet: false, ew: ["another"], lvs: 5, lkl: 5, lsv: 2 }, {}, true);
+            visitorClick("#a");
+            recordedClicks().then((clicks) => {
+                expect(names(clicks)).to.deep.equal(["button#a"]);
+                expect(words(clicks)).to.deep.equal(["Continue to payment"]);
+                expect(Object.keys(clicks[0].event.segmentation).sort()).to.deep.equal(["height", "sel", "txt", "view", "width", "x", "y"]);
+            });
+        });
+
+        it("not when they left the window before the trigger", () => {
+            openWith("<button id='a'>A</button><button id='b'>B</button>", {}, { window: 2 });
+            visitorClick("#a");
+            cy.wait(6500);
+            visitorClick("#b");
+            cy.window().then((win) => win.Countly.recording.send({ after: 1 }));
+            recordedClicks().then((clicks) => expect(names(clicks)).to.deep.equal(["button#b"]));
+        });
+
+        // the last click is in the chunk in progress, or in the one sealed just before the address changes
+        [60, 3].forEach((keyframeInterval) => {
+            it("not when the screen they were on turns out to be hidden, with a chunk of " + keyframeInterval + " seconds", () => {
+                openWith("<button id='a'>A</button><button id='b'>B</button>", { rec_scr: [{ v: "/pin", m: "all" }] }, { keyframeInterval: keyframeInterval });
+                visitorClick("#a");
+                // (shortly before the first chunk is sealed: what is older than a second when the address changes stays)
+                cy.wait(2100);
+                visitorClick("#b");
+                if (keyframeInterval === 3) {
+                    cy.window().its("Countly.recording").invoke("status").its("bufferedMs").should("be.above", 0);
+                }
+                // the page draws the next screen a moment before its address changes
+                cy.window().then((win) => {
+                    win.history.pushState({}, "", "/pin");
+                    win.document.body.innerHTML = "<button id='one'>1</button>";
+                });
+                cy.wait(500);
+                cy.window().then((win) => win.Countly.recording.send({ after: 1 }));
+                recordedClicks().then((clicks) => expect(names(clicks)).to.deep.equal(["button#a"]));
+            });
+        });
+
+        // while the project hides screens, a click of an open recording waits a second: what can happen until then
+        [
+            { name: "is told of then", told: ["button#a"], words: ["Pay now"] },
+            {
+                name: "not when its screen turns out to be hidden",
+                then: (win) => {
+                    win.history.pushState({}, "", "/pin");
+                    win.document.body.innerHTML = "<button id='one'>1</button>";
+                },
+                told: []
+            },
+            { name: "not when another user goes on", then: (win) => win.Countly.change_id("next", false), told: [] },
+            { name: "not when the masking becomes stricter", then: () => deliverServerSettings({ rec_st: study(true), rec_scr: [{ v: "/pin", m: "all" }], rec_mask: "strict" }), told: [] },
+            {
+                name: "not when the visitor opts out, though they opt in again",
+                then: (win) => {
+                    win.Countly.opt_out();
+                    win.Countly.opt_in();
+                },
+                told: []
+            },
+            { name: "is told of when the recording is stopped", then: (win) => win.Countly.recording.stop(), told: ["button#a"], words: ["Pay now"] },
+            { name: "without its words when the page masks them", then: (win) => win.Countly.recording.mask(win.document.getElementById("a")), told: ["button#a"], words: [undefined] },
+            {
+                name: "at once when the page goes away, before the SDK leaves its events to the next page",
+                then: (win) => {
+                    win.dispatchEvent(new win.Event("pagehide"));
+                    expect(win.localStorage.getItem(hp.appKey + "/cly_queue")).to.include("[CLY]_recording_click");
+                },
+                told: ["button#a"],
+                words: ["Pay now"]
+            }
+        ].forEach(({ name, then, told, words: expected }) => {
+            it("a second later while the project hides screens: " + name, () => {
+                openWith("<button id='a'>Pay now</button>", { rec_st: study(true), rec_scr: [{ v: "/pin", m: "all" }] });
+                var clickedAt = 0;
+                visitorClick("#a");
+                cy.window().then((win) => {
+                    clickedAt = Date.now();
+                    expect(JSON.stringify(win.Countly._internals.getLocalQueues()), "at once").to.not.include("[CLY]_recording_click");
+                    if (then) {
+                        then(win);
+                    }
+                });
+                cy.wait(1300);
+                recordedClicks().then((clicks) => {
+                    expect(names(clicks)).to.deep.equal(told);
+                    expect(words(clicks)).to.deep.equal(expected || []);
+                    clicks.forEach((click) => expect(click.event.timestamp).to.be.within(clickedAt - 500, clickedAt));
+                });
+            });
+        });
+
+        it("at once when the page goes away, also where the SDK keeps its events in a storage of the site", () => {
+            openPage([], { storage: "own", behavior_settings: { c: { rec_st: study(true), rec_scr: [{ v: "/pin", m: "all" }] } } }, false);
+            cy.window().its("Countly.recording").invoke("status").its("buffering").should("equal", true);
+            visitorClick("#pay");
+            cy.window().then((win) => {
+                win.dispatchEvent(new win.Event("pagehide"));
+                expect(win.localStorage.getItem("own " + hp.appKey + "/cly_event")).to.include("[CLY]_recording_click");
+            });
+        });
+
+        it("on a link while the project hides screens, though the page goes away for it", () => {
+            openWith("<a id='next' href='recording.html?keep=1'>Next page</a>", { rec_st: study(true), rec_scr: [{ v: "/pin", m: "all" }] });
+            visitorClick("#next");
+            cy.location("search").should("equal", "?keep=1");
+            cy.window().its("Countly.recording.version").should("equal", "0.1.0");
+            recordedClicks().then((clicks) => {
+                expect(names(clicks)).to.deep.equal(["a#next"]);
+                expect(words(clicks)).to.deep.equal(["Next page"]);
+            });
+        });
+
+        it("of a trigger's window too only when their screen does not turn out to be hidden", () => {
+            openWith("<button id='a'>A</button><button id='b'>B</button>", { rec_scr: [{ v: "/pin", m: "all" }] });
+            visitorClick("#a");
+            cy.wait(1500);
+            visitorClick("#b");
+            cy.window().then((win) => {
+                win.Countly.recording.send({ after: 3 });
+                win.history.pushState({}, "", "/pin");
+                win.document.body.innerHTML = "<button id='one'>1</button>";
+            });
+            cy.wait(1300);
+            recordedClicks().then((clicks) => expect(names(clicks)).to.deep.equal(["button#a"]));
+        });
+
+        it("not when another user goes on before the trigger", () => {
+            openWith("<button id='a'>A</button><button id='b'>B</button>", {});
+            visitorClick("#a");
+            cy.window().then((win) => win.Countly.change_id("next", false));
+            visitorClick("#b");
+            cy.window().then((win) => win.Countly.recording.send({ after: 1 }));
+            recordedClicks().then((clicks) => {
+                expect(names(clicks)).to.deep.equal(["button#b"]);
+                expect(clicks[0].device_id).to.equal("next");
+            });
+        });
+
+        it("of the page before too, when the trigger comes on the next one, and once", () => {
+            openWith("<button id='a'>A</button>", {}, { window: 30 });
+            visitorClick("#a");
+            var clickedAt = 0;
+            cy.then(() => {
+                clickedAt = Date.now();
+            });
+            [1, 2].forEach(() => {
+                cy.wait(500);
+                cy.visit("./cypress/fixtures/recording.html?keep=1");
+                cy.window().its("Countly.recording").invoke("status").its("bufferedMs").should("be.above", 500);
+                cy.window().then((win) => win.Countly.recording.send({ after: 1 }));
+                cy.wait(1500);
+            });
+            recordedClicks().then((clicks) => {
+                expect(names(clicks)).to.deep.equal(["button#a"]);
+                expect(clicks[0].event.timestamp).to.be.within(clickedAt - 500, clickedAt);
+            });
+        });
+
+        it("not on what is hidden or on a hidden screen, nor when the keyboard or a script made them", () => {
+            openWith("<div id='pad'><button id='five' class='cly-mask'>5</button> <button id='six' class='cly-mask'>6</button> <button id='eight' class='cly-mask'>8</button></div><div class='cly-block' id='card'><button id='number'>4111</button></div><div class='cly-mask' id='host'></div><button id='open'>Open</button>",
+                { rec_st: study(true), rec_scr: [{ v: "/pin", m: "all" }] });
+            cy.window().then((win) => {
+                win.document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = "<button>7</button>";
+                win.document.getElementById("open").addEventListener("click", (event) => {
+                    win.clickedWithKey = event.isTrusted && event.detail === 0;
+                });
+                // no mouse events then, only the click
+                win.document.getElementById("eight").addEventListener("pointerdown", (event) => event.preventDefault());
+            });
+            visitorClick("#five");
+            // it ends on another key: a click on the pad, which is not hidden itself
+            visitorClick("#five", "#six");
+            visitorClick("#number");
+            visitorClick("#eight");
+            visitorClick((doc) => doc.getElementById("host").shadowRoot.querySelector("button"));
+            cy.get("#open").focus();
+            cy.press(Cypress.Keyboard.Keys.SPACE);
+            cy.window().its("clickedWithKey").should("equal", true);
+            cy.window().then((win) => {
+                win.document.getElementById("open").click();
+                clickOn(win, win.document.getElementById("open"));
+                win.history.pushState({}, "", "/pin");
+            });
+            visitorClick("#open");
+            recordedClicks().should("have.length", 0);
+        });
+
+        it("at most 50 in a chunk", () => {
+            openWith("<button id='a'>A</button>", { rec_st: study(true) }, { keyframeInterval: 60 });
+            for (var i = 0; i < 55; i++) {
+                visitorClick("#a");
+            }
+            recordedClicks().should("have.length", 50);
+        });
+
+        it("once for a label and its field, and with the name of what holds both places when the button comes up elsewhere", () => {
+            openWith("<p><label id='terms'><input type='checkbox' id='ok'> I agree to all of the terms</label></p><div id='bar'><button id='left'>Left</button> <button id='right'>Right</button></div>", { rec_st: study(true) });
+            visitorClick("#terms");
+            cy.get("#ok").should("be.checked");
+            visitorClick("#left", "#right");
+            recordedClicks().then((clicks) => {
+                expect(names(clicks)).to.deep.equal(["label#terms", "div#bar"]);
+                expect(words(clicks)).to.deep.equal(["I agree to all of the terms", undefined]);
+            });
+            // (a newer Chrome gives the click on the field the look of one of the pointer: only what reads the clicks can tell)
+            cy.window().then((win) => {
+                win.Countly.recording.stop();
+                var read = [];
+                win.addEventListener("click", (event) => read.push(win.Countly._internals.recording.readClick(event)), true);
+                clickOn(win, win.document.getElementById("terms"));
+                expect(read.map((click) => click && click.segmentation.sel)).to.deep.equal(["label#terms", null]);
+            });
+        });
+
+        it("with the name a rage click on the same element has", () => {
+            openWith("<div class='tools'><button class='icon add'><span>Add</span></button></div>", { rec_st: study(true) });
+            cy.window().then((win) => win.Countly.track_clicks(null, { rage: true }));
+            [1, 2, 3, 4].forEach(() => visitorClick(".tools span"));
+            recordedClicks().then((clicks) => queuedActions().then((actions) => {
+                var rage = actions.find((action) => action.segmentation.type === "rage_click");
+                expect(names(clicks)).to.deep.equal([1, 2, 3, 4].map(() => rage.segmentation.sel));
+                expect(words(clicks)[0]).to.equal("Add");
+            }));
+        });
+
+        it("with its words in the order they are read, also in a web component, at most 64 characters of them and no half one", () => {
+            openWith("<style>#mails::before{content:'New'}</style><button id='mails'>mails <b>from</b> Kim</button><p><shop-button>Order</shop-button></p>"
+                + "<button id='long'>" + "x".repeat(63) + "\u{1F600} more</button><input id='search' placeholder='Search here'><input id='typed' value='secret'><button id='bare' style='width:20px;height:20px'></button>", { rec_st: study(true) });
+            cy.window().then((win) => {
+                win.document.querySelector("shop-button").attachShadow({ mode: "open" }).innerHTML = "<button><slot></slot> now</button>";
+            });
+            // nothing on the page says so: the next full picture of it has the component's own markup
+            cy.wait(2500);
+            ["#mails", "shop-button", "#long", "#search", "#typed", "#bare"].forEach((selector) => visitorClick(selector));
+            recordedClicks().then((clicks) => {
+                expect(words(clicks)).to.deep.equal(["New mails from Kim", "Order now", "x".repeat(63), "Search here", undefined, undefined]);
+                expect(clicks[4].event.segmentation).to.not.have.property("txt");
+            });
+        });
+
+        it("with only the words of its own when it is no link and no button: a paragraph has its text, what just holds others has none", () => {
+            openWith("<div id='part' style='height:400px'><p id='text'>Read <b>more</b> about it</p><button id='pay'><span>Pay</span> now</button></div>", { rec_st: study(true) });
+            ["#text", "#part", "#pay"].forEach((selector) => visitorClick(selector));
+            recordedClicks().then((clicks) => {
+                expect(names(clicks)).to.deep.equal(["p#text", "div#part", "button#pay"]);
+                expect(words(clicks)).to.deep.equal(["Read about it", undefined, "Pay now"]);
+            });
+        });
+
+        [
+            { mask: "inputs", expected: ["Write to jane@example.com", "Continue to payment", "Shown in whole"] },
+            { mask: "sensitive", expected: ["Write to [email]", "Continue to payment", "Shown in whole"] },
+            { mask: "partial", expected: ["Write to [email]", "Conti*** ** *******", "Shown in whole"] },
+            { mask: "strict", expected: [undefined, undefined, "Shown in whole"] }
+        ].forEach(({ mask, expected }) => {
+            it("with the words as the recording shows them, with the masking level " + mask, () => {
+                openWith("<p><button id='mail'>Write to jane@example.com</button></p><p><button id='pay'>Continue to payment</button></p><p><button id='shown' class='cly-show'>Shown in whole</button></p>", { rec_mask: mask, rec_st: study(true) });
+                ["#mail", "#pay", "#shown"].forEach((selector) => visitorClick(selector));
+                recordedClicks().then((clicks) => expect(words(clicks)).to.deep.equal(expected));
+            });
+        });
+
+        it("without words that the page masks between the click and the trigger", () => {
+            openWith("<button id='a'>Account 12</button><button id='b'>Close</button>", {});
+            visitorClick("#a");
+            visitorClick("#b");
+            cy.wait(2500);
+            visitorClick("#a");
+            cy.window().then((win) => {
+                win.Countly.recording.mask(win.document.getElementById("a"));
+                win.Countly.recording.send({ after: 1 });
+            });
+            recordedClicks().then((clicks) => {
+                expect(names(clicks)).to.deep.equal(["button#a", "button#b", "button#a"]);
+                expect(words(clicks)).to.deep.equal([undefined, "Close", undefined]);
+            });
+        });
+    });
+
     describe("loaded before init", () => {
         it("attaches during init, so the page's first view carries the tab's stream", () => {
             var uploads = acceptUploads();
@@ -620,8 +1437,7 @@ describe("Session Replay recording", () => {
             var uploads = acceptUploads();
             var study = { id: "study_late", until: Date.now() + 3600000, md: 600, idle: 300, ia: false, av: false };
             var stream = null;
-            // the page's own settings record nothing: only the server's later answer does
-            openBeforeInit({ recording: { enabled: false, keyframeInterval: 2 } }, { consent: true, late: true });
+            openBeforeInit({ recording: { keyframeInterval: 2 } }, { consent: true, late: true });
             cy.window().its("Countly.recording").invoke("status").its("buffering").should("equal", false);
             queuedView("landing").then((view) => {
                 cy.window().then((win) => {
@@ -652,7 +1468,7 @@ describe("Session Replay recording", () => {
 
         it("when the server's settings record nothing, the requests after them carry no stream", () => {
             var uploads = acceptUploads();
-            openBeforeInit({ recording: { enabled: false } }, { consent: true, late: true });
+            openBeforeInit({}, { consent: true, late: true });
             queuedView("landing").then((view) => {
                 expect(view.rsid, "the first view, before the settings").to.match(/^s[0-9a-f]{24}$/);
             });
@@ -706,18 +1522,78 @@ describe("Session Replay recording", () => {
             });
         });
 
+        [
+            { name: "another user", conf: { device_id: "next", clear_stored_id: true }, next: { app_key: hp.appKey, device_id: "next" } },
+            { name: "another app of the site", conf: { app_key: "ANOTHER_APP_KEY" }, next: { app_key: "ANOTHER_APP_KEY", device_id: "recording-tester" } }
+        ].forEach(({ name, conf, next }) => {
+            it("a next page of " + name + " has a stream of its own from the start of its session on, and nothing of the page before", () => {
+                var uploads = acceptUploads();
+                var streamBefore = null;
+                var openedAt = null;
+                openPage(uploads, { recording: { keyframeInterval: 2 } }, false);
+                cy.window().its("Countly.recording").invoke("status").its("buffering").should("equal", true);
+                cy.wait(2500);
+                cy.window().then((win) => {
+                    streamBefore = win.sessionStorage.getItem("cly_rsid");
+                });
+                conf = Object.assign({ recording: { keyframeInterval: 2 }, behavior_settings: { c: turnedOn() }, manual_session_control: false }, conf);
+                cy.visit("./cypress/fixtures/recording_before_init.html?keep=1&c=" + encodeURIComponent(JSON.stringify(conf)), {
+                    onBeforeLoad: () => {
+                        openedAt = Date.now();
+                    }
+                });
+                cy.window().its("Countly.recording").invoke("status").its("buffering").should("equal", true);
+                cy.window().then((win) => {
+                    next.stream = win.sessionStorage.getItem("cly_rsid");
+                    expect(next.stream).to.match(/^s[0-9a-f]{24}$/).and.not.equal(streamBefore);
+                    next.rid = win.Countly.recording.send({ after: 1 });
+                });
+                recordingUploads(uploads, () => next.rid).then((chunks) => {
+                    chunks.forEach((chunk) => {
+                        expect(chunk.query).to.include(next);
+                        expect(Number(chunk.query.ct0), "when it starts").to.be.at.least(openedAt);
+                    });
+                });
+                cy.fetch_local_request_queue(next.app_key).then((rq) => {
+                    var requests = rq.filter((r) => r.device_id === next.device_id);
+                    expect(requests.some((r) => r.begin_session), "the start of the session").to.equal(true);
+                    expect([...new Set(requests.map((r) => r.rsid))], "the streams its requests name").to.deep.equal([next.stream]);
+                });
+            });
+        });
+
+        it("the stream goes on after a merge, on the next page too", () => {
+            var stream = null;
+            openPage([], { recording: { keyframeInterval: 2 } }, false);
+            cy.window().its("Countly.recording").invoke("status").its("buffering").should("equal", true);
+            cy.window().then((win) => {
+                stream = win.sessionStorage.getItem("cly_rsid");
+                win.Countly.change_id("signed-in", true);
+                expect(win.sessionStorage.getItem("cly_rsid")).to.equal(stream);
+            });
+            cy.visit("./cypress/fixtures/recording.html?keep=1");
+            cy.window().its("Countly.recording").invoke("status").its("buffering").should("equal", true);
+            cy.window().then((win) => {
+                expect(win.Countly.get_device_id()).to.equal("signed-in");
+                expect(win.sessionStorage.getItem("cly_rsid")).to.equal(stream);
+            });
+        });
+
         it("withdrawing the consent on the next page drops what the closing page kept for it", () => {
             var uploads = acceptUploads();
             var kept = () => cy.window().then((win) => Object.keys(win.sessionStorage).filter((key) => key.indexOf("cly_rec_buf:") === 0));
-            openPage(uploads, { recording: { keyframeInterval: 2 } }, true);
+            openPage(uploads, { require_consent: true, recording: { keyframeInterval: 2 } }, true);
             cy.window().its("Countly.recording").invoke("status").its("buffering").should("equal", true);
             cy.wait(1000);
             // the next page records nothing itself, so what the first one kept stays where it was put
-            cy.visit("./cypress/fixtures/recording.html?keep=1&consent=1&c=" + encodeURIComponent(JSON.stringify({ recording: { enabled: false } })));
+            cy.window().then((win) => {
+                win.localStorage.setItem(hp.appKey + "/cly_config", JSON.stringify({ v: 2, t: Date.now(), c: { rec: false } }));
+            });
+            cy.visit("./cypress/fixtures/recording.html?keep=1&consent=1&c=" + encodeURIComponent(JSON.stringify({ require_consent: true })));
             cy.window().its("Countly.recording.version").should("equal", "0.1.0");
             kept().should("have.length", 1);
             cy.window().then((win) => {
-                win.Countly.remove_consent("session_replay");
+                win.Countly.remove_consent("session-replay");
             });
             kept().should("have.length", 0);
         });
@@ -1083,9 +1959,6 @@ describe("Session Replay recording", () => {
                 var box = win.document.createElement("div");
                 box.innerHTML = editor("typed secret", "") + editor("shown code", "readonly");
                 win.document.body.appendChild(box);
-                var line = win.document.querySelector(".ace_line");
-                win.Countly.track_clicks();
-                line.click();
             });
             cy.wait(2500);
             sealedNodes().then((nodes) => {
@@ -1093,10 +1966,6 @@ describe("Session Replay recording", () => {
                 expect(shown).to.include.members(["***** ******", "shown code"]);
                 expect(shown.filter((t) => t === "77").length, "both editors' line numbers").to.equal(2);
                 expect(shown).to.not.include("typed secret");
-            });
-            cy.wait(1000);
-            queuedEvents().then((events) => {
-                expect(JSON.stringify(events), "nor in the click's label").to.not.include("typed secret");
             });
         });
 
@@ -1258,16 +2127,8 @@ describe("Session Replay recording", () => {
             cy.wait(2500);
             cy.window().then((win) => {
                 win.document.querySelector("b").textContent = "someone.else";
-                win.Countly.track_clicks();
-                win.document.querySelector("button").click();
             });
-            cy.wait(500);
-            cy.fetch_local_request_queue().then((requests) => cy.fetch_local_event_queue().then((events) => {
-                var sent = JSON.stringify([requests, events]);
-                expect(sent, "the clicked button's label").to.include("Call [phone]");
-                expect(sent).not.to.include("Call +90");
-            }));
-            cy.wait(2500);
+            cy.wait(3000);
             sealedRows().then((rows) => {
                 var kept = JSON.stringify(rows.map((row) => row.chunk));
                 ["@", "jane", "someone", "joe", "kim"].forEach((text) => expect(kept, text).not.to.include(text));
@@ -1316,19 +2177,8 @@ describe("Session Replay recording", () => {
             cy.wait(2500);
             cy.window().then((win) => {
                 win.Countly.recording.show(win.document.getElementById("later"));
-                win.Countly.track_clicks();
-                win.document.getElementById("buy").click();
             });
-            cy.wait(1200);
-            cy.window().then((win) => win.document.getElementById("mixed").click());
-            cy.wait(1200);
-            cy.window().then((win) => win.document.getElementById("other").click());
-            cy.wait(500);
-            cy.fetch_local_request_queue().then((requests) => cy.fetch_local_event_queue().then((events) => {
-                var sent = JSON.stringify([requests, events]);
-                expect(sent).to.include("Buy now");
-                ["Hidden button", "Kim"].forEach((text) => expect(sent, text).not.to.include(text));
-            }));
+            cy.wait(2500);
             cy.window().then((win) => {
                 win.history.pushState({}, "", "/quiet");
                 win.document.body.innerHTML = "<p class='cly-show'>Ruled out</p>";
@@ -1354,21 +2204,12 @@ describe("Session Replay recording", () => {
                         "<button id='pay'>Continue to payment</button>";
                 });
                 cy.wait(2500);
-                cy.window().then((win) => {
-                    win.Countly.track_clicks();
-                    win.document.getElementById("pay").click();
-                });
-                cy.wait(500);
-                cy.fetch_local_request_queue().then((requests) => cy.fetch_local_event_queue().then((events) => {
-                    expect(JSON.stringify([requests, events])).to.include(side === "start" ? "Conti*** ** *******" : "******** ** **yment");
-                }));
-                cy.wait(2500);
                 sealedRows().then((rows) => {
                     var nodes = rows.flatMap((row) => row.chunk.data.frames).flatMap((frame) => frame[4]);
                     var shown = nodes.map((node) => node[8]).filter(Boolean);
                     var expected = side === "start"
-                        ? ["Your or*** ** ** *** ***", "Our ********", "Ship**** *****", "FREE ********", "Bala*** *****", "Write to [email]", "Added ** *** *****", "Sear** *** ****", "Shown in whole"]
-                        : ["**** ***** ** ** its way", "*** *****cts", "******** *ates", "**** ****VERY", "******* *****", "***** ** [email]", "***** ** *** style", "****** *** shop", "Shown in whole"];
+                        ? ["Conti*** ** *******", "Your or*** ** ** *** ***", "Our ********", "Ship**** *****", "FREE ********", "Bala*** *****", "Write to [email]", "Added ** *** *****", "Sear** *** ****", "Shown in whole"]
+                        : ["******** ** **yment", "**** ***** ** ** its way", "*** *****cts", "******** *ates", "**** ****VERY", "******* *****", "***** ** [email]", "***** ** *** style", "****** *** shop", "Shown in whole"];
                     expected.forEach((text) => expect(shown, text).to.include(text));
                     var kept = shown.join("|");
                     ["98765", "jane", "Jane", "Private", "Blocked", "words", "here", "Typed"].concat(side === "start" ? ["Smith", "Jan"] : ["order", "Balance"]).forEach((text) => expect(kept, text).not.to.include(text));
@@ -1538,30 +2379,6 @@ describe("Session Replay recording", () => {
                 var kept = JSON.stringify(rows.map((row) => row.chunk.data));
                 expect(kept).not.to.include("Jane");
                 expect(kept).to.include("Pricing");
-            });
-        });
-
-        it("tells nothing of what is done in a masked part or on a hidden screen", () => {
-            var uploads = acceptUploads();
-            openPage(uploads, { recording: { keyframeInterval: 2 }, behavior_settings: { c: { rec_scr: [{ v: "/pin", m: "all" }] } } }, true);
-            cy.window().its("Countly.recording").invoke("status").its("buffering").should("equal", true);
-            cy.window().then((win) => {
-                win.Countly.track_inputs();
-                win.Countly.track_links();
-                win.Countly.track_clicks();
-                var change = (el) => el.dispatchEvent(new win.Event("change", { bubbles: true }));
-                win.document.body.innerHTML = "<div class='cly-mask'><input id='a'><a id='b' href='#jane'>Jane</a></div><input id='c'>";
-                var queued = () => JSON.stringify(win.Countly._internals.getEventQueue()) + JSON.stringify(win.Countly._internals.getRequestQueue());
-                change(win.document.getElementById("a"));
-                win.document.getElementById("b").click();
-                expect(queued()).not.to.include("jane");
-                expect(queued()).not.to.include("input#a");
-                change(win.document.getElementById("c"));
-                expect(decodeURIComponent(queued())).to.include("input#c");
-                win.history.pushState({}, "", "/pin");
-                win.document.body.innerHTML = "<input id='d'>";
-                change(win.document.getElementById("d"));
-                expect(decodeURIComponent(queued())).not.to.include("input#d");
             });
         });
 
@@ -1788,7 +2605,10 @@ describe("Session Replay recording", () => {
                 expect([frame.x, frame.y, frame.w, frame.h], "the embedded page, cut").to.deep.equal([20, 100, 200, 120]);
                 cy.window().then((win) => {
                     var veil = all.find((n) => n.style[0] === "rgba(1, 2, 3, 0.5)");
-                    expect([veil.x, veil.y, veil.w, veil.h, veil.flags & 1], "the veil").to.deep.equal([0, 0, win.innerWidth, win.innerHeight, 1]);
+                    // (a scroll bar that takes its own room is not under it, and can be part of a pixel wide)
+                    var seen = win.document.scrollingElement;
+                    expect([veil.x, veil.y, veil.h, veil.flags & 1], "the veil").to.deep.equal([0, 0, seen.clientHeight, 1]);
+                    expect(veil.w, "the width of the veil").to.be.closeTo(seen.clientWidth, 1);
                 });
                 var dim = all.find((n) => n.style[0] === "rgba(3, 2, 1, 0.4)");
                 expect([dim.x, dim.y, dim.w, dim.h], "a box placed in the page itself").to.deep.equal([0, 167, 700, 900]);

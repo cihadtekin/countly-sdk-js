@@ -1,9 +1,7 @@
-// Shared by the SDK and the recording module, which can load before the SDK: imports nothing.
+// What the page hides from recordings, with a class or with Countly.recording.mask().
 
 /** An element masked with Countly.recording.mask(): a page that writes its class again keeps the attribute. */
 var MASKED = "data-cly-mask";
-/** What the page hides from recordings, as a selector. */
-var HIDING = ".cly-mask,.cly-block,[" + MASKED + "]";
 
 /**
  * @param {Element} el - element
@@ -35,21 +33,4 @@ function isOverHidden(event) {
     return path.some(isHiding);
 }
 
-/**
- * Does the page ask to show an element where all text is masked? Not one that is, or is in, something it hides.
- * @param {Element} el - element
- * @returns {boolean} true when it does
- */
-function isShown(el) {
-    var shown = false;
-    for (var node = el; node; node = node.assignedSlot || node.parentNode || node.host) {
-        var classes = node.classList;
-        if (isHiding(node)) {
-            return false;
-        }
-        shown = shown || !!classes && classes.contains("cly-show");
-    }
-    return shown;
-}
-
-export { HIDING, MASKED, isHiding, isMasked, isOverHidden, isShown };
+export { MASKED, isHiding, isMasked, isOverHidden };

@@ -8,26 +8,23 @@
 // - Behaviour study recordings: whole sessions of devices the server put into a study,
 //   streamed as they are recorded.
 //
-// Everything with analytical meaning is sent as ordinary Countly events by the SDK; the
-// recording holds only what is needed to draw the screen. PLAN.md (session-replays plugin)
-// describes the design.
+// Everything with analytical meaning is sent as ordinary Countly events by the SDK, also the
+// clicks of a recording ("[CLY]_recording_click"); the recording holds only what is needed to
+// draw the screen.
 import { createWireRecorder, maskRecorded } from "./wire.js";
 import { createCapture } from "./capture.js";
 import { createOutbox } from "./outbox.js";
 import { createBufferMirror } from "./buffer-mirror.js";
-import { HIDES, followScreens, hiddenOfText, hidesAsMuchAs, matchesScope, readRules } from "./screens.js";
+import { CHANGE_MS, HIDES, followScreens, hiddenOfText, hidesAsMuchAs, matchesScope, readRules } from "./screens.js";
 import { createLeftovers } from "./leftovers.js";
-import { partOfText } from "./partial.js";
-import { hideSensitive } from "./sensitive.js";
-import { MASKED, isShown } from "../HiddenPlaces.js";
+import { MASKED, isHiding } from "./hidden-places.js";
 import * as zoneFree from "./zone-free.js";
-import { guardAll, onFailure } from "./guard.js";
+import { guard, guardAll, onFailure } from "./guard.js";
 
 var VERSION = "0.1.0";
 // how long a page waits for its server settings before deciding that nothing records (see syncStream)
 var SETTINGS_WAIT_MS = 3000;
 var DEFAULTS = {
-    enabled: true,
     window: 40,
     after: 10,
     maxDuration: 300,
@@ -40,7 +37,7 @@ var DEFAULTS = {
     privacy: { maskAllText: false, maskSensitiveText: false, maskAllInputs: true }
 };
 var SERVER_KEYS = {
-    rec: "enabled", rec_sr: "sampleRate", rec_w: "window", rec_a: "after", rec_md: "maxDuration",
+    rec_sr: "sampleRate", rec_w: "window", rec_a: "after", rec_md: "maxDuration",
     rec_mb: "maxBytes", rec_pd: "maxPerDay"
 };
 
@@ -177,6 +174,8 @@ function createRecordingModule(Countly) {
     var watchesNavigation = false;
     // triggered recordings still in their `after` seconds
     var openTriggered = [];
+    // clicks of an open recording that can still turn out to be on a hidden screen
+    var waiting = [];
     var study = null;
     var studyRecording = null;
     // set while the page closes or recording stops: the study recording's chunk sealed then is its last
@@ -200,10 +199,20 @@ function createRecordingModule(Countly) {
         }
     });
 
-    /** @returns {Object} the effective settings: server > init > defaults (PLAN.md 8.4) */
+    /** @returns {Object} whose recordings are made now: {app_key, device_id}, without an ID in offline mode */
+    function readOwner() {
+        var info = bridge.info();
+        return { app_key: info.app_key, device_id: info.isTemporaryId ? undefined : info.device_id };
+    }
+    var owner = readOwner();
+
+    /**
+     * @returns {Object} the effective settings: server > init > defaults. Only the server turns recording on: "rec" the
+     * recordings of triggers, and a study (rec_st) its own, also without "rec"
+     */
     function settings() {
         var init = bridge.initConfig() || {};
-        var server = bridge.serverConfig() || {};
+        var server = (bridge.serverConfig() || {}).c || {};
         var s = Object.assign({}, DEFAULTS, init);
         s.triggers = Object.assign({}, DEFAULTS.triggers, init.triggers || {});
         s.privacy = Object.assign({}, DEFAULTS.privacy, init.privacy || {});
@@ -212,6 +221,7 @@ function createRecordingModule(Countly) {
                 s[SERVER_KEYS[key]] = server[key];
             }
         });
+        s.enabled = server.rec === true;
         // crash triggers: one switch each for unhandled (rec_tcf) and handled (rec_tcn) errors
         if (typeof server.rec_tcf === "boolean" || typeof server.rec_tcn === "boolean") {
             s.triggers.crash = {
@@ -248,16 +258,13 @@ function createRecordingModule(Countly) {
         return s;
     }
 
-    /**
-     * @param {Element} [el] - an element of the page, for what is hidden of its text
-     * @returns {number} what is hidden of the texts of the screen the page is on, one of HIDES
-     */
-    function textHides(el) {
-        return hiddenOfText(settings().privacy, screens.now(), !!el && isShown(el));
+    /** @returns {number} what is hidden of the texts of the screen the page is on, one of HIDES */
+    function textHides() {
+        return hiddenOfText(settings().privacy, screens.now());
     }
 
     /**
-     * The settings a recording starts with, by their SDK Manager keys, and when the server gave them.
+     * The settings a recording starts with, by their SDK Manager keys, and when the server gave them (its clock).
      * @returns {Object} {at, values}
      */
     function usedSettings() {
@@ -275,7 +282,7 @@ function createRecordingModule(Countly) {
         };
         var used = {
             values: {
-                rec: !!s.enabled,
+                rec: s.enabled,
                 rec_mask: privacy.maskAllText ? "strict" : privacy.maskTextPart ? "partial" : privacy.maskSensitiveText ? "sensitive" : privacy.maskAllInputs ? "inputs" : "none",
                 rec_sr: Math.round(s.sampleRate * 10000) / 100,
                 rec_w: s.window,
@@ -297,28 +304,42 @@ function createRecordingModule(Countly) {
                 return { v: rule.v.slice(0, 256), m: rule.m };
             });
         }
-        // an SDK older than this module does not say when
-        var at = bridge.serverConfigAt && bridge.serverConfigAt();
-        if (at) {
+        var at = (bridge.serverConfig() || {}).t;
+        if (typeof at === "number") {
             used.at = at;
         }
         return used;
     }
 
-    /** @returns {string} this tab's recording stream id (kept for the tab's life) */
+    /** @returns {string} this tab's recording stream id, kept for the tab's life while the user and the app stay the same */
     function streamId() {
-        var key = "cly_rsid";
         try {
-            var existing = window.sessionStorage.getItem(key);
-            if (existing) {
-                return existing;
+            var id = window.sessionStorage.getItem("cly_rsid");
+            // (the page before can have been another user's, or another app's)
+            if (!id || window.sessionStorage.getItem("cly_rsid_of") !== JSON.stringify(owner)) {
+                id = randomId("s");
+                window.sessionStorage.setItem("cly_rsid", id);
+                window.sessionStorage.setItem("cly_rsid_of", JSON.stringify(owner));
             }
-            var id = randomId("s");
-            window.sessionStorage.setItem(key, id);
             return id;
         }
-        catch (e) {
+        catch {
             return randomId("s");
+        }
+    }
+
+    /**
+     * The user the tab's stream was begun for goes on with it under another device ID.
+     * @param {Object} before - the owner with the ID before
+     */
+    function keepStream(before) {
+        try {
+            if (window.sessionStorage.getItem("cly_rsid_of") === JSON.stringify(before)) {
+                window.sessionStorage.setItem("cly_rsid_of", JSON.stringify(owner));
+            }
+        }
+        catch {
+            // no storage: each use makes a new one
         }
     }
 
@@ -337,7 +358,7 @@ function createRecordingModule(Countly) {
                 window.localStorage.setItem(key, JSON.stringify(state));
             }
         }
-        catch (e) {
+        catch {
             // storage unavailable: no daily cap across page loads
         }
         return state.n;
@@ -384,10 +405,8 @@ function createRecordingModule(Countly) {
             v: 1, rid: rec.rid, stream: rec.stream, seq: seq, format: chunk.format, recorder: chunk.recorder,
             t0: chunk.t0, t1: chunk.t1, keyframe: true, screen: chunk.screen, overlay: chunk.overlay, data: chunk.data
         };
-        // whose it is, as it is now: by the time it goes out another user may be here
-        var info = bridge.info();
         var job = {
-            app_key: info.app_key, device_id: info.isTemporaryId ? undefined : info.device_id,
+            app_key: owner.app_key, device_id: owner.device_id,
             rid: rec.rid, stream: rec.stream, seq: seq, final: final, ct0: chunk.t0, ct1: chunk.t1, meta: meta(rec), privacy: chunk.privacy
         };
         if (leaving) {
@@ -520,6 +539,65 @@ function createRecordingModule(Countly) {
     }
 
     /**
+     * A click while the page is captured: told of while a triggered recording is open, or a study that collects
+     * interactions records; else kept with the seconds before a trigger.
+     * @param {Object} click - {element, isControl, segmentation}, as the SDK reads it
+     * @param {number} t - when it was
+     * @returns {Object|null} {t, segmentation, ids}: the click to keep and the scene ids its words are from
+     */
+    function onClick(click, t) {
+        var isWanted = openTriggered.length > 0 || (!!studyRecording && !!study && study.ia);
+        if (!isWanted && !bufferWanted) {
+            return null;
+        }
+        var words = recorder.wordsOf ? recorder.wordsOf(click.element, !click.isControl) : { text: "", ids: [] };
+        if (words.text) {
+            click.segmentation.txt = words.text;
+        }
+        var kept = { t: t, segmentation: click.segmentation, ids: words.ids };
+        if (!isWanted) {
+            return kept;
+        }
+        tell(kept);
+        return null;
+    }
+
+    /**
+     * Tells of a click of an open recording: at once, or, while the project hides screens, when nothing can drop it any more.
+     * @param {Object} click - {t, segmentation, ids}
+     */
+    function tell(click) {
+        var left = settings().privacy.screens.length ? click.t + CHANGE_MS - clock() : 0;
+        if (left > 0 && !leaving) {
+            // (one timer, for the oldest)
+            if (waiting.push(click) === 1) {
+                zoneFree.setTimer(tellWaiting, left);
+            }
+            return;
+        }
+        bridge.record("[CLY]_recording_click", click.segmentation, click.t);
+    }
+
+    /** Tells of the clicks that waited long enough, and of all when the page goes away. */
+    function tellWaiting() {
+        waiting.splice(0).forEach(tell);
+    }
+
+    /**
+     * A triggered recording opened: the clicks kept with its chunks are told of, each with its own time and only once.
+     * @param {Array} chunks - its chunks so far
+     */
+    function tellKeptClicks(chunks) {
+        chunks.filter(function(chunk) {
+            return chunk.clicks && chunk.clicks.length;
+        }).forEach(function(chunk) {
+            chunk.clicks.forEach(tell);
+            chunk.clicks = [];
+            mirror.put(streamId(), chunk);
+        });
+    }
+
+    /**
      * @param {Object} rec - study recording
      * @param {Object} chunk - its latest chunk
      * @returns {string|null} why it ends with this chunk, or null
@@ -538,7 +616,7 @@ function createRecordingModule(Countly) {
     }
 
     /**
-     * The tab's stream on the SDK's requests (PLAN.md 5.4): on while capturing, and while this page
+     * The tab's stream on the SDK's requests: on while capturing, and while this page
      * still waits for its server settings; off otherwise.
      */
     function syncStream() {
@@ -565,7 +643,10 @@ function createRecordingModule(Countly) {
     function startCapture() {
         if (stopped || !bridge.hasConsent() || !bridge.isTracking()) {
             if (capture && !bridge.isTracking()) {
-                dropAll(true);
+                dropAll(false);
+            }
+            else if (capture) {
+                endRecordings();
             }
             return;
         }
@@ -576,7 +657,7 @@ function createRecordingModule(Countly) {
         }
         var s = settings();
         var info = bridge.info();
-        bufferWanted = !!s.enabled && hashUnit(String(info.device_id || "")) < s.sampleRate;
+        bufferWanted = s.enabled && hashUnit(String(info.device_id || "")) < s.sampleRate;
         study = s.study && (!s.study.scope || s.study.scope.some(function(p) {
             return matchesScope(p, window.location.pathname);
         })) ? s.study : null;
@@ -584,6 +665,9 @@ function createRecordingModule(Countly) {
             dropLessMasked();
         }
         if (!bufferWanted && !study) {
+            if (capture) {
+                endRecordings();
+            }
             return;
         }
         if (typeof CompressionStream === "undefined") {
@@ -598,7 +682,7 @@ function createRecordingModule(Countly) {
             capturePrivacy = s.privacy;
             recorder = factory({ privacy: s.privacy, clock: clock, screens: screens });
             ownChunks = new WeakSet();
-            capture = createCapture({ recorder: recorder, keyframeInterval: s.keyframeInterval, clock: clock, onChunk: onChunk, onHide: dropSince, screens: screens, textHides: textHides });
+            capture = createCapture({ recorder: recorder, keyframeInterval: s.keyframeInterval, clock: clock, onChunk: onChunk, onHide: dropSince, readClick: bridge.readClick, onClick: onClick, screens: screens, textHides: textHides });
             bridge.setStream(streamId());
             capture.start();
             log("debug", "capture started with " + recorder.format + (study ? " for study " + study.id : ""));
@@ -609,9 +693,10 @@ function createRecordingModule(Countly) {
         if (study && !studyRecording) {
             startStudyRecording();
             if (study.ia) {
-                bridge.enableStudyInteractions(function() {
-                    return !!studyRecording;
-                });
+                bridge.enableStudyInteractions(guard(function(path) {
+                    // (the name of a hidden key would tell what is entered)
+                    return !!studyRecording && screens.now() !== HIDES.ALL && !(path || []).some(isHiding);
+                }, false));
             }
             if (study.av) {
                 watchNavigation();
@@ -625,6 +710,7 @@ function createRecordingModule(Countly) {
      */
     function dropLessMasked() {
         dropWaiting(maskedEnough);
+        waiting = [];
         capture.stop(true);
         capture = null;
         capturePrivacy = null;
@@ -646,6 +732,10 @@ function createRecordingModule(Countly) {
     function dropSince(since) {
         var tab = streamId();
         var cut = [];
+        var isBefore = function(click) {
+            return click.t <= since;
+        };
+        waiting = waiting.filter(isBefore);
         var trim = function(chunk) {
             if (chunk.t1 <= since || !chunk.data || !Array.isArray(chunk.data.frames)) {
                 return true;
@@ -658,6 +748,7 @@ function createRecordingModule(Countly) {
                 chunk.overlay.pointer = chunk.overlay.pointer.filter(function(entry) {
                     return entry[0] <= since;
                 });
+                chunk.clicks = (chunk.clicks || []).filter(isBefore);
             }
             return chunk.data.frames.length > 0;
         };
@@ -689,14 +780,27 @@ function createRecordingModule(Countly) {
             return;
         }
         var tab = streamId();
+        // (a kept click with words of it goes without them)
+        var takeWords = function(clicks) {
+            clicks.forEach(function(click) {
+                if (click.ids.some(function(id) {
+                    return ids.has(id);
+                })) {
+                    delete click.segmentation.txt;
+                }
+            });
+        };
         var mask = function(chunk) {
             chunk.data.frames.forEach(function(frame) {
                 maskRecorded(frame[4], ids);
             });
+            takeWords(chunk.clicks);
         };
         capture.eachFrame(function(nodes) {
             maskRecorded(nodes, ids);
         });
+        takeWords(capture.clicks());
+        takeWords(waiting);
         buffer.filter(function(chunk) {
             return ownChunks.has(chunk);
         }).forEach(function(chunk) {
@@ -735,7 +839,7 @@ function createRecordingModule(Countly) {
         var t0 = clock();
         studyRecording = { rid: randomId("r"), kind: "study", study: study.id, stream: streamId(), t0: t0, seq: 0, settings: usedSettings() };
         lastRid = studyRecording.rid;
-        bridge.recordStart({ rid: studyRecording.rid, kind: "study", study: study.id, fmt: recorder.format, rec_v: recorder.name + "@" + recorder.version }, t0);
+        bridge.record("[CLY]_recording_start", { rid: studyRecording.rid, kind: "study", study: study.id, fmt: recorder.format, rec_v: recorder.name + "@" + recorder.version }, t0);
         if (study.av) {
             Countly.track_pageview(window.location.pathname);
         }
@@ -766,7 +870,7 @@ function createRecordingModule(Countly) {
         zoneFree.listen(window, "hashchange", check);
     }
 
-    /** Sends what the open recordings hold, and ends them. */
+    /** Sends what the open recordings hold, and ends all recording here. */
     function endRecordings() {
         openTriggered.slice().forEach(finishTriggered);
         if (studyRecording && capture) {
@@ -775,6 +879,7 @@ function createRecordingModule(Countly) {
             ending = false;
         }
         studyRecording = null;
+        stopCapture();
     }
 
     /**
@@ -787,6 +892,7 @@ function createRecordingModule(Countly) {
         });
         openTriggered = [];
         studyRecording = null;
+        waiting = [];
         stopCapture();
         if (isWithdrawn) {
             dropWaiting(isOfOthers);
@@ -797,8 +903,9 @@ function createRecordingModule(Countly) {
     function renewStream() {
         try {
             window.sessionStorage.removeItem("cly_rsid");
+            window.sessionStorage.removeItem("cly_rsid_of");
         }
-        catch (e) {
+        catch {
             // no storage: each use makes a new one
         }
     }
@@ -819,7 +926,7 @@ function createRecordingModule(Countly) {
     }
 
     /**
-     * Turn the buffer into a triggered recording (PLAN.md 7.3): the past `window` seconds,
+     * Turn the buffer into a triggered recording: the past `window` seconds,
      * and `after` more seconds; sent once it has ended.
      * While a recording of the same trigger is open, it covers this one too.
      * @param {string} type - crash, event, view or api
@@ -858,8 +965,9 @@ function createRecordingModule(Countly) {
             rec.trigger.key = triggerKey(key);
         }
         lastRid = rec.rid;
-        bridge.recordStart({ rid: rec.rid, kind: "triggered", trigger: type, trigger_key: rec.trigger.key, fmt: recorder.format, rec_v: recorder.name + "@" + recorder.version }, t0);
+        bridge.record("[CLY]_recording_start", { rid: rec.rid, kind: "triggered", trigger: type, trigger_key: rec.trigger.key, fmt: recorder.format, rec_v: recorder.name + "@" + recorder.version }, t0);
         openTriggered.push(rec);
+        tellKeptClicks(chunks);
         var seconds = Math.min(typeof after === "number" ? after : s.after, s.maxDuration);
         rec.timer = zoneFree.setTimer(function() {
             finishTriggered(rec);
@@ -898,10 +1006,6 @@ function createRecordingModule(Countly) {
     }
 
     // --- SDK notifications ---------------------------------------------------------------------
-    var FAILED = {
-        // (an answer that says nothing is hidden may not be given when it is not known)
-        maskAllText: true, hidesScreen: true, shownText: "", shownLabel: "", isRecording: false
-    };
     onFailure(function(e, isLast) {
         log("error", "the recorder failed: " + e);
         if (isLast) {
@@ -910,30 +1014,6 @@ function createRecordingModule(Countly) {
         }
     });
     bridge.attach(guardAll({
-        isRecording: function() {
-            return !!capture;
-        },
-        /** @returns {boolean} whether an element's text is masked as all text is */
-        maskAllText: function(el) {
-            return textHides(el) >= HIDES.TEXT;
-        },
-        /** @returns {string} a text of the page, or a name in it, as an event may carry it */
-        shownText: function(text) {
-            return textHides() === HIDES.NOTHING ? text : hideSensitive(text);
-        },
-        /** @returns {string} the text of an element as an event may carry it */
-        shownLabel: function(text, el) {
-            var hides = textHides(el);
-            return hides === HIDES.NOTHING ? text : hides === HIDES.SENSITIVE ? hideSensitive(text) : text.split("\n").map(function(line) {
-                return partOfText(line, settings().privacy.showsEnd);
-            }).join("\n");
-        },
-        hidesScreen: function() {
-            return screens.now() === HIDES.ALL;
-        },
-        nodeId: function(el) {
-            return recorder && capture ? recorder.nodeId(el) : undefined;
-        },
         onEvent: function(event) {
             if (!capture) {
                 return;
@@ -967,19 +1047,14 @@ function createRecordingModule(Countly) {
                 trigger("crash", crash.nonfatal ? "nonfatal" : "fatal");
             }
         },
-        onConsent: function(given, byUser) {
-            if (given) {
-                ensureCapture();
+        /** The consent was given or withdrawn: a withdrawal ends what records, and what was recorded before is still sent. */
+        onConsent: function() {
+            if (!bridge.hasConsent()) {
+                endRecordings();
             }
-            else {
-                // consent withdrawn: drop what is buffered and stop; stored recordings stay (PLAN.md 13.2)
-                dropAll(byUser);
-                if (!byUser) {
-                    renewStream();
-                }
-            }
+            ensureCapture();
         },
-        /** The visitor opted out: as a withdrawn consent. */
+        /** The visitor opted out, or is an agent the site ignores: what waits to be sent is dropped too. */
         onOptOut: function() {
             dropAll(true);
         },
@@ -991,34 +1066,41 @@ function createRecordingModule(Countly) {
             renewStream();
         },
         /**
-         * The page goes on with another app: what is recorded so far is sent to the one before.
-         * @param {Function} change - changes the app key
+         * The device ID or the app key is another one now.
+         * @param {boolean} isSame - true for the same user (a merge, or the end of offline mode), whose recording goes on.
+         * Otherwise what is recorded so far is sent as the one before, and the next one gets a stream of its own
          */
-        onAppChange: function(change) {
+        onUserChange: function(isSame) {
+            if (isSame) {
+                var before = owner;
+                owner = readOwner();
+                keepStream(before);
+                outbox.merged(before.device_id, owner.device_id);
+                return;
+            }
+            waiting = [];
             endRecordings();
-            stopCapture();
             renewStream();
-            change();
+            owner = readOwner();
             ensureCapture();
-        },
-        /**
-         * The device ID was changed with merge: the server moves the first one's data to the second.
-         * @param {string} oldId - the ID before
-         * @param {string} newId - the ID now
-         */
-        onMerge: function(oldId, newId) {
-            outbox.merged(oldId, newId);
         },
         onServerConfig: function() {
             ensureCapture();
             settingsArrived();
+        },
+        /** The page goes away, and the SDK leaves the events it has by now to the next one. */
+        onLeave: function() {
+            leaving = true;
+            tellWaiting();
+            leaving = false;
         }
-    }, FAILED));
+    }));
 
     zoneFree.listen(window, "pagehide", function() {
         // the tab is going away: end what is open, keep what is not compressed yet for the
         // next page load, and send what is ready in keepalive requests
         leaving = true;
+        tellWaiting();
         openTriggered.slice().forEach(finishTriggered);
         mirror.keepUnwritten();
         // seal the page's last seconds: the study ends with them, the buffer mirror keeps them for the next page
@@ -1040,9 +1122,9 @@ function createRecordingModule(Countly) {
     });
 
     // (an earlier page can have left what may not be sent any more)
-    dropWaiting(bridge.isTracking() ? maskedEnough : isOfOthers);
+    dropWaiting(bridge.isOptedOut() ? isOfOthers : maskedEnough);
     outbox.restore();
-    sendKeptChunks(bridge.isTracking() ? maskedEnough : isOfOthers);
+    sendKeptChunks(bridge.isOptedOut() ? isOfOthers : maskedEnough);
     ensureCapture();
 
     return guardAll({
@@ -1064,7 +1146,6 @@ function createRecordingModule(Countly) {
         stop: function() {
             stopped = true;
             endRecordings();
-            stopCapture();
         },
         /** @param {Element} el - mask this element's text in recordings */
         mask: function(el) {
@@ -1171,12 +1252,14 @@ function attach() {
     }
     if (waitingOn !== Countly) {
         waitingOn = Countly;
-        Countly._onInit = Countly._onInit || [];
-        Countly._onInit.push(function(instance) {
-            if (instance._internals && instance._internals.recording) {
+        Countly._onInit = function(instance) {
+            try {
                 attachTo(Countly, instance);
             }
-        });
+            catch (e) {
+                instance._internals.log("[ERROR] ", "[recording] could not attach: " + e);
+            }
+        };
     }
     zoneFree.setTimer(attach, 200);
 }
