@@ -1,14 +1,16 @@
-// One capture of the page, cut into chunks (PLAN.md 6.1, 8.2): every chunk starts with a
+// One capture of the page, cut into chunks: every chunk starts with a
 // keyframe, so it can be replayed on its own. The recorder adapter serializes the screen;
 // this file owns the chunk timer and the format-independent overlay tracks.
 
 import * as zoneFree from "./zone-free.js";
-import { isOverHidden } from "../HiddenPlaces.js";
+import { isOverHidden } from "./hidden-places.js";
 import { HIDES } from "./screens.js";
 import { hideInPath } from "./sensitive.js";
 
 var POINTER_INTERVAL = 50;
 var SCROLL_INTERVAL = 100;
+// clicks, changed fields and sent forms, in one chunk
+var MOST_INTERACTIONS = 50;
 
 /**
  * A path without the parts that can name a person or a record: an email, a number of three digits or
@@ -42,8 +44,9 @@ function addressOf(location, hides) {
 }
 
 /**
- * @param {Object} options - {recorder, keyframeInterval (s), clock, onChunk(chunk), onHide(since), screens (from followScreens), textHides(): what is hidden of the texts, one of HIDES}
- * @returns {Object} capture: start, stop, seal, isRunning, lastActivity
+ * @param {Object} options - {recorder, keyframeInterval (s), clock, onChunk(chunk), onHide(since), onInput(event, t): a field
+ * was changed or a form sent, screens (from followScreens), textHides(): what is hidden of the texts, one of HIDES}
+ * @returns {Object} capture: start, stop, seal, eachFrame, hidesClick, note, interactions, isRunning, lastActivity
  */
 function createCapture(options) {
     var recorder = options.recorder;
@@ -58,6 +61,10 @@ function createCapture(options) {
     var scrollTimer = null;
     var lastActivity = clock();
     var lastLocation = null;
+    // how many interactions were told of or kept in the chunk in progress
+    var noted = 0;
+    // the button came up over something hidden: when it went down elsewhere, the click is one on what holds both places
+    var endedOverHidden = false;
     // rrweb carries its own cursor and scroll; the overlay keeps only what it lacks
     var ownPointer = recorder.format !== "rrweb/2";
     /** @returns {number} what the project hides on this screen, one of HIDES */
@@ -65,12 +72,14 @@ function createCapture(options) {
         return options.screens ? options.screens.now() : HIDES.NOTHING;
     };
 
-    /** @returns {Object} an empty chunk starting now */
+    /** @returns {Object} an empty chunk starting now; its interactions stay on the device */
     function newChunk() {
+        noted = 0;
         return {
             t0: clock(),
             t1: clock(),
             frames: [],
+            interactions: [],
             overlay: { pointer: [], scroll: [], viewport: [], visibility: [], location: [] },
             screen: { w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio || 1 }
         };
@@ -126,6 +135,9 @@ function createCapture(options) {
             });
             current.overlay.pointer = current.overlay.pointer.filter(function(entry) {
                 return entry[0] <= since;
+            });
+            current.interactions = current.interactions.filter(function(one) {
+                return one.t <= since;
             });
             if (current.frames.length) {
                 finish();
@@ -190,6 +202,9 @@ function createCapture(options) {
     function pointer(kind) {
         return function(event) {
             activity();
+            if (kind === 2) {
+                endedOverHidden = isOverHidden(event);
+            }
             if (!current || !ownPointer || isOverHidden(event) || hides() === HIDES.ALL) {
                 return;
             }
@@ -203,6 +218,16 @@ function createCapture(options) {
             var point = event.touches && event.touches[0] ? event.touches[0] : (event.changedTouches && event.changedTouches[0]) || event;
             current.overlay.pointer.push([t, Math.round(point.clientX || 0), Math.round(point.clientY || 0), kind]);
         };
+    }
+
+    /**
+     * A field the visitor changed or a form they sent, before the page gets it. Not one that a script says it was.
+     * @param {Event} event - the "change" of the field or the "submit" of the form
+     */
+    function noteInput(event) {
+        if (event.isTrusted && !isOverHidden(event, true) && hides() !== HIDES.ALL) {
+            options.onInput(event, clock());
+        }
     }
 
     return {
@@ -219,6 +244,8 @@ function createCapture(options) {
             listen(document, "touchmove", pointer(4));
             listen(document, "touchend", pointer(5));
             listen(document, "keydown", activity);
+            listen(window, "change", noteInput);
+            listen(window, "submit", noteInput);
             // the address as soon as it changes; history.pushState is caught by the next frame
             listen(window, "hashchange", noteLocation);
             listen(window, "popstate", noteLocation);
@@ -289,6 +316,35 @@ function createCapture(options) {
                     change(frame.upserts);
                 }
             });
+        },
+        /**
+         * @param {MouseEvent} event - a click that the page is about to get
+         * @returns {boolean} true when nothing of it may be recorded: a script made it, it is over something hidden, or its screen is
+         */
+        hidesClick: function(event) {
+            var isOver = endedOverHidden || isOverHidden(event);
+            endedOverHidden = false;
+            return isOver || !event.isTrusted || hides() === HIDES.ALL;
+        },
+        /**
+         * Something the visitor did, at most MOST_INTERACTIONS in a chunk.
+         * @param {Object} one - {t, segmentation, ids}
+         * @param {boolean} isKept - true to keep it with the chunk in progress, false when it is told of
+         * @returns {boolean} false for one too many
+         */
+        note: function(one, isKept) {
+            if (!current || noted >= MOST_INTERACTIONS) {
+                return false;
+            }
+            noted++;
+            if (isKept) {
+                current.interactions.push(one);
+            }
+            return true;
+        },
+        /** @returns {Array} the interactions kept in the chunk in progress */
+        interactions: function() {
+            return current ? current.interactions : [];
         },
         isRunning: function() {
             return running;

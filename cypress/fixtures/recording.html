@@ -1,6 +1,7 @@
 <!-- Used in recording tests: the SDK and the Session Replay recording module (modules/recording) on one page.
-     ?c=<JSON> is merged into the init config; ?consent=1 gives the session_replay consent right after init;
-     ?keep=1 is the next page of the same visit: the storage the earlier page left stays. -->
+     ?c=<JSON> is merged into the init config; ?consent=1 gives the session-replay consent right after init;
+     ?keep=1 is the next page of the same visit: the storage the earlier page left stays. A storage "own" in the config is an
+     object of the site. -->
 <html>
 <head>
   <script type='module'>
@@ -13,16 +14,24 @@
       window.sessionStorage.clear();
     }
     var conf = query.c ? JSON.parse(decodeURIComponent(query.c)) : {};
+    if (conf.storage === "own") {
+      conf.storage = {
+        getItem: (key) => localStorage.getItem("own " + key),
+        setItem: (key, value) => localStorage.setItem("own " + key, value),
+        removeItem: (key) => localStorage.removeItem("own " + key)
+      };
+    }
     // the recording module attaches to the page's Countly, as it does to the SDK's script tag
     window.Countly = Countly;
     Countly.init(Object.assign({
-      app_key: "YOUR_APP_KEY",
-      url: "https://your.domain.count.ly",
+      app_key: "TEST_APP_KEY",
+      // an address of its own: Cypress holds back the requests of a page whose predecessor sent to the same one as it closed
+      url: "https://your.domain.count.ly/" + Date.now(),
       device_id: "recording-tester",
       test_mode: true
     }, conf));
     if (query.consent === "1") {
-      Countly.add_consent(["session_replay"]);
+      Countly.add_consent(["session-replay"]);
     }
     Countly.track_errors();
     // a page of its own: no upload or buffered chunk an earlier test's page left in IndexedDB

@@ -57,13 +57,14 @@
     window.Countly = Countly;
     await import('../../modules/recording/index.js');
     Countly.init({
-      app_key: "YOUR_APP_KEY",
+      app_key: "TEST_APP_KEY",
       url: "https://your.domain.count.ly",
       device_id: "recording-tester",
       test_mode: true,
-      recording: { keyframeInterval: 1 }
+      recording: { keyframe_interval: 1 },
+      behavior_settings: { c: { rec: true } }
     });
-    Countly.add_consent(["session_replay"]);
+    Countly.add_consent(["session-replay"]);
     Countly.track_pageview("landing");
   </script>
 </head>

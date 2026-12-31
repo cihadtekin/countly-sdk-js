@@ -60,8 +60,8 @@ import { partOf, partTexts } from "./partial.js";
 import { BLOCK, besideFound, hasLabel, labelFound, markAlone, markTexts, markTyped, readTyped } from "./sensitive.js";
 import * as zoneFree from "./zone-free.js";
 import { guard } from "./guard.js";
-import { isTypedEditor, isEditorGutter } from "../CodeEditors.js";
-import { isHiding, isMasked as isMaskedByPage } from "../HiddenPlaces.js";
+import { isTypedEditor, isEditorGutter } from "./code-editors.js";
+import { isHiding, isMasked as isMaskedByPage } from "./hidden-places.js";
 
 var VERSION = "0.1.0";
 // a page of text is a node per line: a long article in the band is over a thousand of them
@@ -86,6 +86,9 @@ var PRESSED_SIZE = 200;
 var PRESSED_SCALE = 0.25;
 var PRESSED_SHIFT = 4;
 
+// the words on a clicked element have at most this many characters
+var MOST_WORDS = 64;
+
 // a code that is typed has this many characters
 var LEAST_CODE = 4;
 var LONGEST_CODE = 12;
@@ -96,6 +99,8 @@ var LEAST_COPY = 3;
 var LONGEST_ANIMATION = 3000;
 // how many times a change is looked at again for its animations: a page can start a new one each time one ends
 var MOST_LOOKS = 2;
+// how often the address is looked at while the project hides screens, in ms
+var LOOK_INTERVAL = 250;
 // how far a text can sit from its box's corner, in pixels, and still be drawn at it
 var TEXT_OFFSET = 1.5;
 // how text in a code editor is masked: its line numbers are left as they are
@@ -472,7 +477,7 @@ function numberOf(item) {
  */
 function isCopyOf(text, value) {
     var plain = function(t) {
-        return t.replace(/[\s!-\/:-@[-`{-~]/g, "").toLowerCase();
+        return t.replace(/[\s!-/:-@[-`{-~]/g, "").toLowerCase();
     };
     var b = plain(value);
     // (what was found to be sensitive in it is marked: the rest says whether it is one)
@@ -888,7 +893,7 @@ function transformText(text, transform, el) {
             });
         }
     }
-    catch (e) {
+    catch {
         // a page can name a language there is none of
     }
     return text;
@@ -928,7 +933,7 @@ function isOnTop(el) {
     try {
         return !!ask && el.matches(ask);
     }
-    catch (e) {
+    catch {
         // an older browser has no such selector, nor popovers; its dialogs are fixed or absolute boxes
         return false;
     }
@@ -1624,7 +1629,7 @@ function kindOf(el) {
 /**
  * Creates a cly-wire recorder for one document.
  * @param {Object} options - {privacy: {maskAllText, maskTextPart, showsEnd, maskSensitiveText, maskAllInputs}, clock, screens (from followScreens)}
- * @returns {Object} recorder adapter: start, stop, keyframe, nodeId, packChunk
+ * @returns {Object} recorder adapter: start, stop, keyframe, recordedIds, wordsOf, packChunk
  */
 function createWireRecorder(options) {
     var privacy = (options && options.privacy) || {};
@@ -1705,6 +1710,8 @@ function createWireRecorder(options) {
     var hiddenBefore = new Set();
     // reads the page again once the screen left behind is no longer hidden
     var unhiding = null;
+    // looks whether the address is another one now
+    var looking = null;
     var sink = null;
     var observer = null;
     var pending = null;
@@ -1805,6 +1812,25 @@ function createWireRecorder(options) {
             pair[which] = nextId++;
         }
         return pair[which];
+    }
+
+    /**
+     * Goes through what is recorded of a node of the page and of what is in it, in reading order.
+     * @param {Object} node - the node
+     * @param {Function} note - gets each scene id; true when no more are wanted
+     * @param {boolean} [ownOnly] - leaves out the elements in it
+     * @returns {boolean} true when it was
+     */
+    function eachIdOf(node, note, ownOnly) {
+        var made = generatedIds.get(node) || [];
+        var tell = function(id) {
+            return !!id && note(id) === true;
+        };
+        return [made[2], made[0], ids.get(node), textIds.get(node)].concat(lineIds.get(node) || []).some(tell)
+            || (node.nodeType === 1 && Array.prototype.some.call(drawnChildren(node), function(child) {
+                return !(ownOnly && child.nodeType === 1) && eachIdOf(child, note);
+            }))
+            || [made[1]].concat(made.slice(3)).some(tell);
     }
 
     /**
@@ -2441,9 +2467,9 @@ function createWireRecorder(options) {
                 }
                 // a button's text the page does not draw in the middle of it
                 if (shown && kind === KIND.BUTTON && !pieces && !turn && tag !== "INPUT") {
-                    var label = textBox(el, rect, style, range, ratio);
-                    if (label && !label.cut && Math.abs(label.left + label.right - rect.left - rect.right) > 8) {
-                        textAt = label;
+                    var words = textBox(el, rect, style, range, ratio);
+                    if (words && !words.cut && Math.abs(words.left + words.right - rect.left - rect.right) > 8) {
+                        textAt = words;
                     }
                 }
                 if (shown && kind === KIND.SURFACE && !pieces && !turn) {
@@ -2554,7 +2580,10 @@ function createWireRecorder(options) {
                                 continue;
                             }
                             var after = !l && pieces[p].lines[1];
-                            var larger = after && isLargeLetter(line, after) ? (line.bottom - line.top) / (after.bottom - after.top) : 0;
+                            // (Firefox makes the box of a large letter only as high as the letter, so its style tells the size too)
+                            var larger = after && isLargeLetter(line, after)
+                                ? Math.max((line.bottom - line.top) / (after.bottom - after.top), parseFloat(window.getComputedStyle(el, "::first-letter").fontSize) / parseFloat(style.fontSize))
+                                : 0;
                             var lineHeightPx = larger ? line.bottom - line.top : Math.max(leading, line.bottom - line.top);
                             var lineId = lineIdOf(pieces[p].node, l);
                             var drawn = transformText(texts[l], style.textTransform, el);
@@ -2806,7 +2835,7 @@ function createWireRecorder(options) {
         // (every single character, not only the code's own: which of them is hidden would tell)
         scene.forEach(codes.length ? function(node) {
             var text = node[8] && node[2] !== KIND.FIELD && !(node[9] & FLAG.MASKED) ? node[8].trim() : "";
-            if (/^[\p{L}\p{N}]$/u.test(text) || (text.length >= LEAST_CODE && codes.indexOf(text.replace(/[\s\-]/g, "")) !== -1)) {
+            if (/^[\p{L}\p{N}]$/u.test(text) || (text.length >= LEAST_CODE && codes.indexOf(text.replace(/[\s-]/g, "")) !== -1)) {
                 node[8] = maskText(node[8]);
                 node[9] = node[9] & ~FLAG.PART | FLAG.MASKED;
             }
@@ -2990,6 +3019,16 @@ function createWireRecorder(options) {
                     changed();
                 }
             });
+            if (privacy.screens && privacy.screens.length) {
+                // an address that changes after its screen was drawn changes nothing else on the page
+                var address = window.location.href;
+                looking = zoneFree.setRepeat(function() {
+                    if (window.location.href !== address) {
+                        address = window.location.href;
+                        capture(false);
+                    }
+                }, LOOK_INTERVAL);
+            }
             capture(true);
         },
 
@@ -3009,25 +3048,11 @@ function createWireRecorder(options) {
             zoneFree.clearTimer(settling);
             settling = null;
             zoneFree.clearTimer(unhiding);
+            zoneFree.clearRepeat(looking);
             listeners.forEach(function(l) {
                 zoneFree.unlisten(l[0], l[1], l[2], true);
             });
             listeners = [];
-        },
-
-        /**
-         * The scene id of an element (or of its nearest recorded ancestor), for sg.nid on events.
-         * @param {Element} el - element
-         * @returns {number|undefined} id
-         */
-        nodeId: function(el) {
-            for (var node = el; node && node.nodeType === 1; node = node.parentElement) {
-                var id = ids.get(node);
-                if (id && previous.has(id)) {
-                    return id;
-                }
-            }
-            return undefined;
         },
 
         /**
@@ -3036,21 +3061,33 @@ function createWireRecorder(options) {
          */
         recordedIds: function(root) {
             var found = new Set();
-            var note = function(id) {
-                if (id) {
-                    found.add(id);
-                }
-            };
-            var read = function(node) {
-                note(ids.get(node));
-                note(textIds.get(node));
-                (lineIds.get(node) || []).concat(generatedIds.get(node) || []).forEach(note);
-                if (node.nodeType === 1) {
-                    Array.prototype.forEach.call(drawnChildren(node), read);
-                }
-            };
-            read(root);
+            eachIdOf(root, function(id) {
+                found.add(id);
+            });
             return found;
+        },
+
+        /**
+         * The words on an element as the last scene has them, so with all that is hidden there.
+         * @param {Element} el - element
+         * @param {boolean} ownOnly - only its own, not those on the elements in it
+         * @returns {Object} {text, ids}: its texts in reading order, "" when only placeholders are left of them, and the ids
+         * of the nodes that had them
+         */
+        wordsOf: function(el, ownOnly) {
+            var text = "";
+            var from = [];
+            eachIdOf(el, function(id) {
+                var node = previous.get(id);
+                if (node && node[8]) {
+                    text = (text + " " + node[8]).replace(/\s+/g, " ").trim();
+                    from.push(id);
+                }
+                return text.length >= MOST_WORDS;
+            }, ownOnly);
+            // (not half of a character of two parts)
+            text = text.slice(0, MOST_WORDS).replace(/[\uD800-\uDBFF]$/, "").trim();
+            return { text: /[^*\s]/.test(text) ? text : "", ids: from };
         },
 
         /**
